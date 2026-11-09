@@ -41,12 +41,21 @@ const unixSeconds = (what: string, required = false): Param => ({
   description: `${what} as Unix seconds (integer), e.g. 1730419200 for 2024-11-01T00:00:00Z.`,
 });
 
+/** Usage `limit` caps per bucket_width, from the vendor reference (defaults: 1d 7, 1h 24, 1m 60). */
+const USAGE_LIMIT_CAPS = { '1d': 31, '1h': 168, '1m': 1440 };
+
 /** Parameters every usage endpoint (20-29) shares; `limit` counts time buckets. */
 const usageBase: Record<string, Param> = {
   start_time: unixSeconds('Start of the range (inclusive)', true),
   end_time: unixSeconds('End of the range (exclusive)'),
   bucket_width: { type: 'string', enum: ['1m', '1h', '1d'], description: 'Bucket size. Default 1d.' },
-  limit: limit(1440, 'Number of time buckets; the vendor maximum depends on bucket_width (1d: 31, 1h: 168, 1m: 1440).'),
+  limit: {
+    type: 'integer',
+    minimum: 1,
+    capBy: { param: 'bucket_width', default: '1d', caps: USAGE_LIMIT_CAPS },
+    description:
+      'Number of time buckets per page. Default and maximum depend on bucket_width: 1d default 7, max 31; 1h default 24, max 168; 1m default 60, max 1440. Larger values are capped to the maximum for the bucket_width in use.',
+  },
   page: { type: 'string', description: 'Page token: pass next_page from the previous response. Omit for the first page.' },
   project_ids: ids('project IDs'),
 };
@@ -64,7 +73,12 @@ function usageCommon(groupBy: readonly string[], extra: Record<string, Param> = 
 }
 
 function groupByParam(values: readonly string[]): Param {
-  return { type: 'array', enum: values, description: 'Break results down by these fields.' };
+  return {
+    type: 'array',
+    enum: values,
+    description:
+      "Break results down by these fields. A result's grouping fields (e.g. project_id, user_id) are only populated when grouped by that field and are null otherwise, so group by project_id and user_id to attribute usage to a client project or person.",
+  };
 }
 
 const USAGE_GROUP_BY = ['project_id', 'user_id', 'api_key_id', 'model'] as const;
@@ -212,7 +226,11 @@ const ENDPOINTS: Endpoint[] = [
       actor_emails: ids('actor email addresses'),
       project_ids: ids('project IDs'),
       resource_ids: ids('resource IDs the events target'),
-      tenant_only: { type: 'boolean', description: 'Only events scoped to this organization (tenant), not platform-wide ones.' },
+      tenant_only: {
+        type: 'boolean',
+        description:
+          'Return only tenant-scoped events for this organization. Required to retrieve tenant-scoped events such as role.bound_to_resource and role.unbound_from_resource; when true, every event_types value must be tenant-scoped. Default false.',
+      },
     },
   },
   // 17
@@ -269,7 +287,7 @@ const ENDPOINTS: Endpoint[] = [
       'Image usage (images generated, edited, or varied) in time buckets, optionally filtered by size or source and grouped by project, user, API key, model, size, or source. Times are Unix seconds.',
     path: '/organization/usage/images',
     query: usageCommon([...USAGE_GROUP_BY, 'size', 'source'], {
-      sizes: ids('image sizes, e.g. 1024x1024'),
+      sizes: { type: 'array', enum: ['256x256', '512x512', '1024x1024', '1792x1792', '1024x1792'], description: 'Only include these image sizes.' },
       sources: { type: 'array', enum: ['image.generation', 'image.edit', 'image.variation'], description: 'Only include these image sources.' },
     }),
   },

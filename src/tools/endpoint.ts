@@ -5,7 +5,8 @@
  * - each `{name}` in the path is a required ID, validated and percent-encoded;
  * - array params go on the wire in bracket form (`group_by[]=a&group_by[]=b`);
  * - `wire` renames a param on the wire (`effective_at_gte` -> `effective_at[gte]`);
- * - integers above `maximum` are capped to the vendor maximum;
+ * - integers above `maximum` are capped to the vendor maximum, which may
+ *   depend on another argument (`capBy`, e.g. usage `limit` per `bucket_width`);
  * - nothing the caller did not set is sent (no invented defaults).
  */
 import type { Tool, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
@@ -18,9 +19,17 @@ export const READ_ONLY: ToolAnnotations = { readOnlyHint: true, destructiveHint:
 
 type Common = { description: string; required?: boolean; wire?: string };
 
+/** A maximum chosen by another argument's value, e.g. usage `limit` per `bucket_width`. */
+export interface CapBy {
+  param: string;
+  /** Value assumed when the caller omits `param` (the vendor default). */
+  default: string;
+  caps: Record<string, number>;
+}
+
 export type Param =
   | (Common & { type: 'string'; enum?: readonly string[] })
-  | (Common & { type: 'integer'; minimum: number; maximum?: number })
+  | (Common & { type: 'integer'; minimum: number; maximum?: number; capBy?: CapBy })
   | (Common & { type: 'boolean' })
   | (Common & { type: 'array'; enum?: readonly string[] });
 
@@ -41,8 +50,10 @@ function schemaFor(p: Param): Record<string, object | string | number> {
   switch (p.type) {
     case 'string':
       return { type: 'string', description: p.description, ...(p.enum ? { enum: [...p.enum] } : { maxLength: MAX_STRING }) };
-    case 'integer':
-      return { type: 'integer', description: p.description, minimum: p.minimum, ...(p.maximum !== undefined ? { maximum: p.maximum } : {}) };
+    case 'integer': {
+      const maximum = p.capBy ? Math.max(...Object.values(p.capBy.caps)) : p.maximum;
+      return { type: 'integer', description: p.description, minimum: p.minimum, ...(maximum !== undefined ? { maximum } : {}) };
+    }
     case 'boolean':
       return { type: 'boolean', description: p.description };
     case 'array':
@@ -63,7 +74,14 @@ function checkString(value: unknown, key: string, allowed?: readonly string[]): 
   return s;
 }
 
-function queryValue(key: string, p: Param, value: unknown): QueryValue | undefined {
+/** The cap for an integer param: fixed, or looked up from the argument named by capBy (validated separately). */
+function maximumFor(p: Param & { type: 'integer' }, args: ToolArgs): number | undefined {
+  if (!p.capBy) return p.maximum;
+  const chosen = typeof args[p.capBy.param] === 'string' ? (args[p.capBy.param] as string).trim() : p.capBy.default;
+  return p.capBy.caps[chosen] ?? p.capBy.caps[p.capBy.default];
+}
+
+function queryValue(key: string, p: Param, value: unknown, args: ToolArgs): QueryValue | undefined {
   switch (p.type) {
     case 'string':
       return checkString(value, key, p.enum);
@@ -71,7 +89,8 @@ function queryValue(key: string, p: Param, value: unknown): QueryValue | undefin
       const n = typeof value === 'string' && /^\s*-?\d+\s*$/.test(value) ? Number(value) : value;
       if (typeof n !== 'number' || !Number.isSafeInteger(n)) throw new ArgumentError(`"${key}" must be an integer.`);
       if (n < p.minimum) throw new ArgumentError(`"${key}" must be at least ${p.minimum}.`);
-      return p.maximum !== undefined ? Math.min(n, p.maximum) : n;
+      const maximum = maximumFor(p, args);
+      return maximum !== undefined ? Math.min(n, maximum) : n;
     }
     case 'boolean':
       if (typeof value !== 'boolean') throw new ArgumentError(`"${key}" must be true or false.`);
@@ -122,7 +141,7 @@ export function endpointTool(spec: Endpoint): ToolDef {
           if (p.required) throw new ArgumentError(`"${key}" is required.`);
           continue;
         }
-        params[wireName(key, p)] = queryValue(key, p, value);
+        params[wireName(key, p)] = queryValue(key, p, value, args);
       }
       return adminGet(creds, { path, query: params });
     },
