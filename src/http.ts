@@ -1,14 +1,31 @@
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { lockGatewayMode, MAX_BODY_BYTES, maxUpstreamBytes, narrowTiers, parseAuthMode, requestTimeoutMs, TOOL_TIERS_HEADER, type AuthMode } from './config.js';
+import { validateAdminKey } from './auth.js';
+import { runWithCredentials } from './client.js';
+import { ADMIN_KEY_ENV, lockGatewayMode, MAX_BODY_BYTES, narrowTiers, parseAuthMode, TOOL_TIERS_HEADER, type AuthMode } from './config.js';
 import { verifyS2sHeader, S2S_HEADER } from './s2s-verify.js';
 import { createServer } from './server.js';
 import { getDefaultToolset, toolsetForTiers } from './tools/index.js';
-import { OpenAiAdminCredentials } from './types.js';
-import { runWithCredentials } from './client.js';
+import type { OpenAiAdminCredentials } from './types.js';
 import { logger } from './utils/logger.js';
 
+/**
+ * HTTP transport. Fails closed:
+ * - refuses to start without a real CONDUIT_S2S_SECRET (>= 32 chars, not a
+ *   known placeholder, not a repeated pattern) unless MCP_ALLOW_INSECURE_DEV=1,
+ *   which binds 127.0.0.1 only;
+ * - AUTH_MODE=gateway takes the Admin key only from the per-request
+ *   X-OpenAI-Admin-Key header and never falls back to the process
+ *   environment (the process is locked to gateway mode once the server starts);
+ * - AUTH_MODE=env refuses to start without a real Admin key in OPENAI_ADMIN_KEY;
+ * - X-Conduit-Tool-Tiers can only narrow OPENAI_ADMIN_TOOL_TIERS for one request.
+ */
+
+const LOOPBACK_HOST = '127.0.0.1';
 export const MIN_S2S_SECRET_LENGTH = 32;
+
+/** Request header carrying the tenant's Admin key in gateway mode. Node lowercases incoming header names. */
+export const ADMIN_KEY_HEADER = 'x-openai-admin-key';
 
 const KNOWN_PLACEHOLDER_SECRETS = new Set([
   'replace-with-a-real-secret',
@@ -22,17 +39,19 @@ const KNOWN_PLACEHOLDER_SECRETS = new Set([
   'example',
   'replace-me',
   's2s-secret',
-  'openai-admin-s2s-secret',
+  'conduit-s2s-secret',
 ]);
 
 export class StartupError extends Error {}
+
+export type { AuthMode };
 
 export interface HttpConfig {
   s2sSecret: string;
   host: string;
   port: number;
   authMode: AuthMode;
-  allowInsecureDev: boolean;
+  allowedHosts: ReadonlySet<string> | null;
 }
 
 function isLoopbackHost(host: string): boolean {
@@ -40,6 +59,7 @@ function isLoopbackHost(host: string): boolean {
   return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1';
 }
 
+/** Placeholder, too short, or a short pattern repeated (e.g. "aaaa..." or "abcabc..."). */
 export function s2sSecretProblem(secret: string): string | null {
   if (KNOWN_PLACEHOLDER_SECRETS.has(secret.toLowerCase())) return 'is a known placeholder';
   if (/replace|changeme|change-me|placeholder|example|your-?secret/i.test(secret)) return 'looks like a placeholder';
@@ -49,106 +69,137 @@ export function s2sSecretProblem(secret: string): string | null {
   return null;
 }
 
+function parseAllowedHosts(raw: string | undefined): ReadonlySet<string> | null {
+  const entries = (raw ?? '')
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+  return entries.length ? new Set(entries) : null;
+}
+
+/** Validates the environment for the HTTP transport. Throws StartupError; never logs the secret or the key. */
 export function resolveHttpConfig(env: NodeJS.ProcessEnv = process.env): HttpConfig {
   let authMode: AuthMode;
   try {
-    authMode = parseAuthMode(env.OPENAI_ADMIN_AUTH_MODE);
-  } catch (error) {
-    throw new StartupError((error as Error).message);
+    authMode = parseAuthMode(env.AUTH_MODE);
+  } catch (err) {
+    throw new StartupError((err as Error).message);
   }
 
-  const port = Number.parseInt(env.OPENAI_ADMIN_HTTP_PORT ?? '8080', 10);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new StartupError('OPENAI_ADMIN_HTTP_PORT must be a valid TCP port.');
-  const configuredHost = (env.OPENAI_ADMIN_HTTP_HOST ?? '').trim();
-  const secret = (env.OPENAI_ADMIN_S2S_SECRET ?? '').trim();
-  const allowInsecureDev = env.OPENAI_ADMIN_ALLOW_INSECURE_DEV === '1';
-  let host = configuredHost || '127.0.0.1';
+  const port = Number.parseInt(env.MCP_HTTP_PORT || '8080', 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new StartupError('MCP_HTTP_PORT must be a valid TCP port.');
+
+  const configuredHost = (env.MCP_HTTP_HOST ?? '').trim();
+  const secret = (env.CONDUIT_S2S_SECRET ?? '').trim();
+  let host = configuredHost || LOOPBACK_HOST;
 
   if (!secret) {
-    if (!allowInsecureDev) {
-      throw new StartupError('Refusing to start HTTP server: OPENAI_ADMIN_S2S_SECRET is empty. Set it or set OPENAI_ADMIN_ALLOW_INSECURE_DEV=1 for local development.');
+    if (env.MCP_ALLOW_INSECURE_DEV !== '1') {
+      throw new StartupError(
+        'Refusing to start HTTP server: CONDUIT_S2S_SECRET is empty. Set it to the gateway-provisioned secret (openssl rand -hex 32), or set MCP_ALLOW_INSECURE_DEV=1 for local development only.'
+      );
     }
     if (configuredHost && !isLoopbackHost(configuredHost)) {
-      logger.error(`OPENAI_ADMIN_HTTP_HOST=${configuredHost} ignored: OPENAI_ADMIN_ALLOW_INSECURE_DEV=1 without OPENAI_ADMIN_S2S_SECRET binds 127.0.0.1 only.`);
+      logger.error(`MCP_HTTP_HOST=${configuredHost} ignored: MCP_ALLOW_INSECURE_DEV=1 without CONDUIT_S2S_SECRET binds ${LOOPBACK_HOST} only.`);
     }
-    logger.error('SECURITY WARNING: starting HTTP WITHOUT service-to-service authentication (OPENAI_ADMIN_ALLOW_INSECURE_DEV=1). Local development only; bound to 127.0.0.1.');
-    host = '127.0.0.1';
+    logger.error(
+      'SECURITY WARNING: starting HTTP WITHOUT service-to-service authentication (MCP_ALLOW_INSECURE_DEV=1). Local development only; bound to 127.0.0.1.'
+    );
+    host = LOOPBACK_HOST;
   } else {
     const problem = s2sSecretProblem(secret);
-    if (problem) throw new StartupError(`Refusing to start HTTP server: OPENAI_ADMIN_S2S_SECRET ${problem}.`);
+    if (problem) {
+      throw new StartupError(`Refusing to start HTTP server: CONDUIT_S2S_SECRET ${problem}. Generate one with \`openssl rand -hex 32\`.`);
+    }
   }
 
   if (authMode === 'env') {
-    const missing = ['OPENAI_ADMIN_ADMIN_KEY'].filter((key) => !(env[key] ?? '').trim());
-    if (missing.length) throw new StartupError(`AUTH_MODE=env requires ${missing.join(', ')}.`);
+    const key = (env[ADMIN_KEY_ENV] ?? '').trim();
+    if (!key) throw new StartupError(`AUTH_MODE=env requires ${ADMIN_KEY_ENV}.`);
+    try {
+      validateAdminKey(key);
+    } catch (err) {
+      throw new StartupError(`Refusing to start: ${ADMIN_KEY_ENV} is not usable. ${(err as Error).message}`);
+    }
   }
 
-  return { s2sSecret: secret, host, port, authMode, allowInsecureDev };
+  return { s2sSecret: secret, host, port, authMode, allowedHosts: parseAllowedHosts(env.MCP_ALLOWED_HOSTS) };
 }
 
 function headerValue(value: string | string[] | undefined): string | undefined {
-  if (value === undefined) return undefined;
-  return Array.isArray(value) ? value.join(',') : value;
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.headersSent) return;
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+
+function hostAllowed(req: IncomingMessage, allowed: ReadonlySet<string> | null): boolean {
+  if (!allowed) return true;
+  const host = (req.headers.host ?? '').trim().toLowerCase();
+  if (!host) return false;
+  if (allowed.has(host)) return true;
+  const withoutPort = host.replace(/^\[([^\]]+)\](:\d+)?$/, '$1').replace(/:\d+$/, '');
+  return allowed.has(withoutPort);
+}
+
+class BodyTooLargeError extends Error {}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const declared = Number.parseInt(req.headers['content-length'] ?? '', 10);
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) throw new BodyTooLargeError();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buf = chunk as Buffer;
+    size += buf.length;
+    if (size > MAX_BODY_BYTES) throw new BodyTooLargeError();
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  return text ? JSON.parse(text) : undefined;
+}
+
+/** Gateway mode: the Admin key comes only from this request's header. Prefix validation happens per tool call, as a clear tool error. */
+function gatewayCredentials(req: IncomingMessage): OpenAiAdminCredentials | undefined {
+  const adminKey = headerValue(req.headers[ADMIN_KEY_HEADER]);
+  return adminKey ? { adminKey } : undefined;
+}
+
+/** Raw tier header if present (even empty, which narrows to no tools); undefined if absent. */
 function tierHeader(req: IncomingMessage): string | undefined {
   const raw = req.headers[TOOL_TIERS_HEADER];
   if (raw === undefined) return undefined;
   return Array.isArray(raw) ? raw.join(',') : raw;
 }
 
-function sendJson(res: ServerResponse, status: number, value: unknown): void {
-  const body = JSON.stringify(value);
-  res.statusCode = status;
-  res.setHeader('Content-Type', 'application/json');
-  res.end(body);
-}
-
-function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    req.on('data', (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
-        reject(new Error('BodyTooLargeError'));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => {
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch {
-        reject(new Error('ParseError'));
-      }
-    });
-    req.on('error', reject);
-  });
-}
-
-function gatewayCredentials(req: IncomingMessage): { credentials?: OpenAiAdminCredentials; status?: number; error?: string } {
-  const adminKey = headerValue(req.headers['x-openai-admin-key']);
-  if (!adminKey) {
-    return { status: 401, error: 'Missing OpenAI Admin API key. Send the key in the X-OpenAI-Admin-Key header.' };
-  }
-  const credentials: OpenAiAdminCredentials = { adminKey };
-  return { credentials };
-}
-
 export async function startHttpServer(config: HttpConfig = resolveHttpConfig()): Promise<Server> {
   if (config.authMode === 'gateway') lockGatewayMode();
   const toolset = getDefaultToolset();
 
-  const server = createHttpServer(async (req, res) => {
+  const httpServer = createHttpServer(async (req, res) => {
     const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+
     if (pathname === '/health') {
+      // Liveness only: unauthenticated, reads no credentials.
       sendJson(res, 200, { status: 'ok', transport: 'http', mode: config.authMode, timestamp: new Date().toISOString() });
       return;
     }
     if (pathname !== '/mcp') {
       sendJson(res, 404, { error: 'Not found', endpoints: ['/mcp', '/health'] });
+      return;
+    }
+    if (!hostAllowed(req, config.allowedHosts)) {
+      sendJson(res, 403, { error: 'Forbidden: Host header is not in MCP_ALLOWED_HOSTS.' });
+      return;
+    }
+    if (config.s2sSecret && !verifyS2sHeader(headerValue(req.headers[S2S_HEADER]), config.s2sSecret)) {
+      sendJson(res, 401, { error: 'Missing or invalid X-Gateway-S2S header: this endpoint only accepts requests signed by the gateway.' });
       return;
     }
     if (req.method !== 'POST') {
@@ -157,22 +208,28 @@ export async function startHttpServer(config: HttpConfig = resolveHttpConfig()):
       return;
     }
 
-    if (config.s2sSecret && !verifyS2sHeader(headerValue(req.headers[S2S_HEADER]), config.s2sSecret)) {
-      sendJson(res, 401, { error: 'Missing or invalid X-Gateway-S2S header: this endpoint only accepts requests signed by the gateway.' });
-      return;
-    }
-
     let body: unknown;
     try {
       body = await readJsonBody(req);
-    } catch {
-      sendJson(res, 400, { jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' }, id: null });
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        sendJson(res, 413, { error: `Request body exceeds ${MAX_BODY_BYTES} bytes.` });
+        req.destroy();
+      } else {
+        sendJson(res, 400, { jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' }, id: null });
+      }
       return;
     }
 
     const handle = async () => {
+      // Must stay stateless (no session id, JSON responses): the tool call has
+      // to finish inside this request's credential context. A stateful/SSE
+      // transport could serve later messages under a stale tenant context.
       const requested = tierHeader(req);
       const tiers = narrowTiers(toolset.tiers, requested);
+      if (requested !== undefined && tiers.size < toolset.tiers.size) {
+        logger.debug('Tool tiers narrowed by header', { configured: [...toolset.tiers], effective: [...tiers] });
+      }
       const server = createServer(toolsetForTiers(tiers));
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       res.on('close', () => {
@@ -185,47 +242,53 @@ export async function startHttpServer(config: HttpConfig = resolveHttpConfig()):
 
     try {
       if (config.authMode === 'gateway') {
-        const { credentials, status, error } = gatewayCredentials(req);
-        if (!credentials) {
-          sendJson(res, status ?? 401, { error });
+        const creds = gatewayCredentials(req);
+        if (!creds) {
+          sendJson(res, 401, { error: 'Unauthorized: missing required gateway header X-OpenAI-Admin-Key.' });
           return;
         }
-        await runWithCredentials(credentials, handle);
+        await runWithCredentials(creds, handle);
         return;
       }
       await handle();
-    } catch {
+    } catch (err) {
+      logger.error('Unhandled MCP request error', { errorType: err instanceof Error ? err.constructor.name : typeof err });
       sendJson(res, 500, { jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null });
     }
   });
 
   await new Promise<void>((resolve, reject) => {
-    const onError = (error: Error) => reject(error);
-    server.once('error', onError);
-    server.listen(config.port, config.host, () => {
-      server.off('error', onError);
+    const onError = (err: Error) => reject(err);
+    httpServer.once('error', onError);
+    httpServer.listen(config.port, config.host, () => {
+      httpServer.off('error', onError);
       logger.info(`HTTP streaming server listening on ${config.host}:${config.port}`, {
         mode: config.authMode,
         tiers: [...toolset.tiers],
         tools: toolset.tools.length,
-        maxUpstreamBytes: maxUpstreamBytes(),
-        timeoutMs: requestTimeoutMs(),
+        hostAllowlist: config.allowedHosts ? config.allowedHosts.size : 'off',
       });
       resolve();
     });
   });
 
-  return server;
+  return httpServer;
 }
 
+// Vitest imports this module to call startHttpServer; skip the CLI entrypoint there.
 if (process.env.VITEST !== 'true') {
   if (process.env.MCP_TRANSPORT === 'http') {
-    startHttpServer(resolveHttpConfig())
-      .then(() => undefined)
-      .catch((error: unknown) => {
-        logger.error(error instanceof Error ? error.message : String(error));
+    try {
+      const config = resolveHttpConfig();
+      getDefaultToolset();
+      startHttpServer(config).catch((error: unknown) => {
+        logger.error('Fatal startup error', { error: error instanceof Error ? error.message : String(error) });
         process.exit(1);
       });
+    } catch (error) {
+      logger.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    }
   } else {
     await import('./index.js');
   }

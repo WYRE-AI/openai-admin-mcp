@@ -9,5 +9,6 @@ export type ToolArgs = Record<string, unknown>;
 export interface ToolDef {
   tier: ToolTier;
   tool: Tool;
-  handler: (args: ToolArgs, credentials: OpenAiAdminCredentials) => Promise<unknown>;
+  /** Receives only the arguments declared in `tool.inputSchema.properties`. Returns a JSON-serializable value; output is redacted and truncated by the dispatcher. */
+  handler: (args: ToolArgs, creds: OpenAiAdminCredentials) => Promise<unknown>;
 }

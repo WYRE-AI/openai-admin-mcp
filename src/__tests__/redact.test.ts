@@ -15,7 +15,7 @@ describe('redaction', () => {
   });
 
   it('does not eat ordinary words that merely contain "sk-"', () => {
-    const text = 'task-runner-for-the-nightly-batch and disk-usage-report-for-project-alpha';
+    const text = 'task-force, disk-usage, risk-review, gpt-4o-mini-2024-07-18';
     expect(redactText(text)).toBe(text);
   });
 

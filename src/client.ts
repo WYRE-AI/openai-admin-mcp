@@ -1,135 +1,183 @@
+/**
+ * The only path to the OpenAI Admin API. The host is a compile-time
+ * constant (never tenant-supplied), so there is no base-URL, host-allowlist,
+ * or DNS-pinning layer; what remains is the request contract:
+ * - GET only, fixed headers, redirect: "manual" and every 3xx is an error;
+ * - the URL is built from an already-encoded path and checked to stay on
+ *   https://api.openai.com/v1 at exactly that path;
+ * - response bodies are bounded while streaming;
+ * - every non-2xx is an error that keeps HTTP status, error type, message,
+ *   param, code, and the x-request-id header.
+ */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { validateAdminKey } from './auth.js';
-import { requestTimeoutMs } from './config.js';
-import { redactText, truncate } from './redact.js';
-import { ArgumentError, InvalidAdminKeyError, MissingCredentialsError, OpenAiAdminApiError, OpenAiAdminAuthError, OpenAiAdminNotFoundError, OpenAiAdminPermissionError, OpenAiAdminRateLimitError } from './types.js';
-import type { OpenAiAdminCredentials } from './types.js';
+import { ADMIN_KEY_ENV, isGatewayMode, maxUpstreamBytes, requestTimeoutMs } from './config.js';
+import { AdminApiError, AdminKeyError, ArgumentError, type OpenAiAdminCredentials } from './types.js';
 import { VERSION } from './version.js';
 
-const credentialStore = new AsyncLocalStorage<OpenAiAdminCredentials>();
+export const OPENAI_API_ORIGIN = 'https://api.openai.com';
+export const OPENAI_API_PREFIX = '/v1';
 
-export function runWithCredentials<T>(credentials: OpenAiAdminCredentials, fn: () => T): T {
-  return credentialStore.run(credentials, fn);
+const credentialStore = new AsyncLocalStorage<OpenAiAdminCredentials>();
+const callerSignal = new AsyncLocalStorage<AbortSignal>();
+
+/** Runs fn with per-request credentials (gateway mode: from X-OpenAI-Admin-Key). */
+export function runWithCredentials<T>(creds: OpenAiAdminCredentials, fn: () => T): T {
+  return credentialStore.run(creds, fn);
 }
 
+/** The per-request (gateway) key in scope, if any. Used by the logger to redact it exactly. */
+export function scopedAdminKey(): string | undefined {
+  return credentialStore.getStore()?.adminKey.trim() || undefined;
+}
+
+/** Per-request credentials if in scope; otherwise OPENAI_ADMIN_KEY, except in gateway mode, which never reads env. */
 export function resolveCredentials(): OpenAiAdminCredentials {
   const scoped = credentialStore.getStore();
   if (scoped) return scoped;
-  const adminKey = (process.env.OPENAI_ADMIN_ADMIN_KEY ?? '').trim();
-  if (!adminKey) throw new MissingCredentialsError('The OpenAI Admin API key is required. Set OPENAI_ADMIN_ADMIN_KEY.');
-  return { adminKey: validateAdminKey(adminKey) };
+  if (isGatewayMode()) {
+    throw new AdminKeyError('No OpenAI Admin key on this request. Gateway mode requires the X-OpenAI-Admin-Key header.');
+  }
+  const adminKey = process.env[ADMIN_KEY_ENV]?.trim();
+  if (!adminKey) throw new AdminKeyError(`No OpenAI Admin key configured. Set ${ADMIN_KEY_ENV}.`);
+  return { adminKey };
 }
 
-export interface OpenAiAdminRequest {
-  method?: 'GET';
+/** Runs fn with the MCP request's cancellation signal, so upstream calls abort when the client cancels or disconnects. */
+export function runWithAbortSignal<T>(signal: AbortSignal | undefined, fn: () => T): T {
+  return signal ? callerSignal.run(signal, fn) : fn();
+}
+
+function requestSignal(): AbortSignal {
+  const timeout = AbortSignal.timeout(requestTimeoutMs());
+  const caller = callerSignal.getStore();
+  return caller ? AbortSignal.any([timeout, caller]) : timeout;
+}
+
+export type QueryValue = string | number | boolean | readonly string[];
+
+export interface AdminRequest {
+  /** Path under /v1 with every dynamic segment already validated and percent-encoded, e.g. `/organization/users`. */
   path: string;
-  query?: Record<string, string | number | boolean | readonly string[] | undefined>;
+  /** Wire names as the vendor expects them, e.g. `group_by[]` or `effective_at[gte]`. Arrays repeat the key. */
+  query?: Record<string, QueryValue | undefined>;
 }
 
-function buildUrl(request: OpenAiAdminRequest): string {
-  const query = new URLSearchParams();
-  for (const [key, value] of Object.entries(request.query ?? {})) {
+export function buildUrl(path: string, query: AdminRequest['query'] = {}): URL {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
     if (value === undefined) continue;
-    if (Array.isArray(value)) {
-      for (const item of value) query.append(`${key}[]`, String(item));
-    } else {
-      query.append(key, String(value));
-    }
+    if (Array.isArray(value)) for (const item of value) params.append(key, item);
+    else params.append(key, String(value));
   }
-  const suffix = query.toString();
-  return `https://api.openai.com/v1${request.path}${suffix ? `?${suffix}` : ''}`;
+  const fullPath = `${OPENAI_API_PREFIX}${path}`;
+  const qs = params.toString();
+  const url = new URL(`${fullPath}${qs ? `?${qs}` : ''}`, OPENAI_API_ORIGIN);
+  if (url.origin !== OPENAI_API_ORIGIN || url.pathname !== fullPath) {
+    throw new ArgumentError('Refusing to call a path outside the OpenAI Admin API.');
+  }
+  return url;
 }
 
-async function readErrorDetail(response: Response, credentials: OpenAiAdminCredentials): Promise<string> {
-  const text = await response.text().catch(() => '');
-  if (!text) return '';
-  let detail = '';
+export async function adminGet(creds: OpenAiAdminCredentials, req: AdminRequest): Promise<unknown> {
+  const adminKey = validateAdminKey(creds.adminKey);
+  const url = buildUrl(req.path, req.query);
+  // No OpenAI-Organization header: the organization is resolved from the Admin key.
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${adminKey}`,
+    accept: 'application/json',
+    'user-agent': `openai-admin-mcp/${VERSION}`,
+  };
+
+  let res: Response;
   try {
-    const parsed = JSON.parse(text) as { error?: { message?: unknown; type?: unknown; param?: unknown; code?: unknown } };
-    const error = parsed.error;
-    const parts: string[] = [];
-    if (typeof error?.message === 'string' && error.message) parts.push(`Error message: ${error.message}`);
-    if (typeof error?.type === 'string') parts.push(`Error type: ${error.type}`);
-    if (typeof error?.param === 'string') parts.push(`Error parameter: ${error.param}`);
-    if (typeof error?.code === 'string') parts.push(`Error code: ${error.code}`);
-    detail = parts.length ? ` ${parts.join('. ')}` : ` ${truncate(text, 1500)}`;
-  } catch {
-    detail = ` ${truncate(text, 1500)}`;
+    res = await fetch(url, { method: 'GET', headers, redirect: 'manual', signal: requestSignal() });
+  } catch (err) {
+    const aborted = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    throw new AdminApiError(aborted ? 'The OpenAI Admin API request timed out or was cancelled.' : 'Could not reach the OpenAI Admin API (network error).');
   }
-  const redactedDetail = redactText(detail, [credentials.adminKey]);
-  const requestId = response.headers.get('x-request-id');
-  if (requestId) return redactedDetail.trim() + ` Request ID: ${requestId}`;
-  return redactedDetail.trim();
-}
 
-async function send(credentials: OpenAiAdminCredentials, request: OpenAiAdminRequest): Promise<Response> {
-  const response = await fetch(buildUrl(request), {
-    method: request.method ?? 'GET',
-    headers: {
-      Authorization: `Bearer ${credentials.adminKey}`,
-      Accept: 'application/json',
-      'User-Agent': `openai-admin-mcp/${VERSION}`,
-    },
-    redirect: 'manual',
-    signal: AbortSignal.timeout(requestTimeoutMs()),
-  });
+  if ((res.status >= 300 && res.status < 400) || res.type === 'opaqueredirect') {
+    await res.body?.cancel().catch(() => undefined);
+    throw new AdminApiError(
+      `OpenAI Admin API answered GET ${OPENAI_API_PREFIX}${req.path} with a redirect (HTTP ${res.status}); refusing to follow it.`,
+      res.status,
+      res.headers.get('x-request-id') ?? undefined,
+    );
+  }
+  if (!res.ok) throw await vendorError(res);
 
-  if (response.status >= 300 && response.status < 400) {
-    const detail = await readErrorDetail(response, credentials);
-    throw new OpenAiAdminApiError(`The OpenAI Admin API redirected (HTTP ${response.status}).${detail}`, response.status, response.headers.get('x-request-id') ?? undefined);
-  }
-  if (response.status === 401) {
-    const detail = await readErrorDetail(response, credentials);
-    throw new OpenAiAdminAuthError(`The Admin key is required and was rejected (HTTP 401).${detail}`, response.status, response.headers.get('x-request-id') ?? undefined);
-  }
-  if (response.status === 403) {
-    const detail = await readErrorDetail(response, credentials);
-    throw new OpenAiAdminPermissionError(`The Admin key is required but lacks permission for this resource (HTTP 403).${detail}`, response.status, response.headers.get('x-request-id') ?? undefined);
-  }
-  if (response.status === 404) {
-    const detail = await readErrorDetail(response, credentials);
-    throw new OpenAiAdminNotFoundError(`The OpenAI Admin API resource was not found (HTTP 404).${detail}`, response.status, response.headers.get('x-request-id') ?? undefined);
-  }
-  if (response.status === 429) {
-    const retryAfter = Number.parseInt(response.headers.get('retry-after') ?? '', 10);
-    throw new OpenAiAdminRateLimitError(`The OpenAI Admin API rate limit was exceeded (HTTP 429).`, Number.isFinite(retryAfter) ? retryAfter : undefined);
-  }
-  return response;
-}
-
-export async function openAiAdminRequest(credentials: OpenAiAdminCredentials, request: OpenAiAdminRequest): Promise<unknown> {
-  const response = await send(credentials, request);
-  const text = await response.text();
+  const text = await readBoundedText(res, maxUpstreamBytes());
   if (!text) return null;
-  const contentType = response.headers.get('content-type') ?? '';
-  if (!contentType.includes('json')) {
-    throw new OpenAiAdminApiError(`The OpenAI Admin API returned malformed JSON (HTTP ${response.status}).`, response.status, response.headers.get('x-request-id') ?? undefined);
-  }
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    throw new OpenAiAdminApiError(`The OpenAI Admin API returned malformed JSON (HTTP ${response.status}).`, response.status, response.headers.get('x-request-id') ?? undefined);
+    throw new AdminApiError(`OpenAI Admin API returned a non-JSON body for GET ${OPENAI_API_PREFIX}${req.path}.`, res.status);
   }
 }
 
-export function describeOpenAiAdminError(error: unknown, credentials: OpenAiAdminCredentials): string {
-  if (error instanceof OpenAiAdminRateLimitError) return error.message;
-  if (error instanceof ArgumentError || error instanceof MissingCredentialsError || error instanceof InvalidAdminKeyError) return error.message;
-  if (error instanceof OpenAiAdminAuthError || error instanceof OpenAiAdminPermissionError || error instanceof OpenAiAdminApiError) {
-    const message = error.message;
-    const redacted = redactText(message, [credentials.adminKey]);
-    const truncated = truncate(redacted, 4000);
-    if (error instanceof OpenAiAdminApiError && error.status) {
-      const requestId = error.requestId ? ` Request ID: ${error.requestId}` : '';
-      return `${message}${requestId}`.trim();
+const MAX_VENDOR_MESSAGE = 1000;
+
+/** Builds the tool error for a non-2xx response from the vendor body {"error":{message,type,param,code}} and x-request-id. */
+async function vendorError(res: Response): Promise<AdminApiError> {
+  const body = await readBoundedText(res, 64 * 1024).catch(() => '');
+  let type: string | undefined;
+  let message: string | undefined;
+  let param: string | undefined;
+  let code: string | undefined;
+  try {
+    const parsed = JSON.parse(body) as { error?: { type?: unknown; message?: unknown; param?: unknown; code?: unknown } };
+    if (typeof parsed.error?.type === 'string') type = parsed.error.type;
+    if (typeof parsed.error?.message === 'string') message = parsed.error.message;
+    if (typeof parsed.error?.param === 'string') param = parsed.error.param;
+    if (typeof parsed.error?.code === 'string') code = parsed.error.code;
+  } catch {
+    message = body.trim() || undefined;
+  }
+  const requestId = res.headers.get('x-request-id') ?? undefined;
+
+  const status = res.status;
+  const hint =
+    status === 401 || status === 403
+      ? ': an OpenAI Admin key is required, and this key is invalid or lacks permission for this endpoint'
+      : status === 404
+        ? ': resource not found'
+        : status === 429
+          ? ': rate limited'
+          : '';
+  const retryAfter = status === 429 ? Number.parseInt(res.headers.get('retry-after') ?? '', 10) : Number.NaN;
+  const detail = [param ? `param: ${param}` : undefined, code ? `code: ${code}` : undefined].filter(Boolean).join(', ');
+  const parts = [
+    `OpenAI Admin API error (HTTP ${status}${type ? ` ${type}` : ''})${hint}.`,
+    message ? message.slice(0, MAX_VENDOR_MESSAGE) : undefined,
+    detail ? `(${detail})` : undefined,
+    Number.isFinite(retryAfter) ? `Retry after ${retryAfter}s.` : undefined,
+    requestId ? `(request_id: ${requestId})` : undefined,
+  ];
+  return new AdminApiError(parts.filter(Boolean).join(' '), status, requestId);
+}
+
+/** Reads a response body as text, cancelling the stream as soon as it exceeds maxBytes. */
+async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
+  const tooLarge = () => new AdminApiError(`OpenAI Admin API response exceeded ${maxBytes} bytes; narrow the query with limit or a shorter time range.`);
+  const declared = Number.parseInt(res.headers.get('content-length') ?? '', 10);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    throw tooLarge();
+  }
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw tooLarge();
     }
-    return truncated;
+    chunks.push(value);
   }
-  if (error instanceof OpenAiAdminNotFoundError) return error.message;
-  const redacted = redactText(error instanceof Error ? error.message : String(error), [credentials.adminKey]);
-  return truncate(redacted, 4000);
-}
-
-export function formatOpenAiAdminError(error: unknown, credentials: OpenAiAdminCredentials): string {
-  return describeOpenAiAdminError(error, credentials);
+  return Buffer.concat(chunks).toString('utf8');
 }

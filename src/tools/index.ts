@@ -1,25 +1,26 @@
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
-import { MissingCredentialsError, OpenAiAdminApiError, OpenAiAdminAuthError, OpenAiAdminNotFoundError, OpenAiAdminPermissionError, OpenAiAdminRateLimitError, ArgumentError, InvalidAdminKeyError } from '../types.js';
-import { resolveCredentials, formatOpenAiAdminError } from '../client.js';
+import { resolveCredentials, runWithAbortSignal } from '../client.js';
 import { ALL_TIERS, maxResponseChars, parseToolTiers, type ToolTier } from '../config.js';
-import { redactText, truncate } from '../redact.js';
+import { renderSafe } from '../redact.js';
+import { AdminApiError, AdminKeyError, ArgumentError } from '../types.js';
 import { logger } from '../utils/logger.js';
-import { OPENAI_ADMIN_TOOLS } from './openai-admin.js';
-import type { OpenAiAdminCredentials } from '../types.js';
-import type { CallToolResult as CallToolResultType, ToolArgs, ToolDef } from './types.js';
+import { CATALOG_TOOLS } from './catalog.js';
+import type { CallToolResult, ToolArgs, ToolDef } from './types.js';
 
-export const ALL_TOOL_DEFS: readonly ToolDef[] = OPENAI_ADMIN_TOOLS;
+/** Every tool this server knows, in tools/list order. Tier filtering happens in buildToolset. */
+export const ALL_TOOL_DEFS: readonly ToolDef[] = CATALOG_TOOLS;
 
 export interface Toolset {
   tiers: ReadonlySet<ToolTier>;
   tools: Tool[];
-  dispatch: (name: string, args: unknown, signal?: AbortSignal) => Promise<CallToolResultType>;
+  dispatch: (name: string, args: unknown, signal?: AbortSignal) => Promise<CallToolResult>;
 }
 
-function errorResult(message: string): CallToolResultType {
+function errorResult(message: string): CallToolResult {
   return { content: [{ type: 'text', text: `Error: ${message}` }], isError: true };
 }
 
+/** Keeps only arguments declared in the tool's input schema; anything else never reaches a handler or OpenAI. */
 export function pickDeclaredArgs(tool: Tool, args: unknown): ToolArgs {
   const declared = Object.keys(tool.inputSchema.properties ?? {});
   const source = args && typeof args === 'object' && !Array.isArray(args) ? (args as ToolArgs) : {};
@@ -30,49 +31,41 @@ export function pickDeclaredArgs(tool: Tool, args: unknown): ToolArgs {
   return out;
 }
 
-function describeError(error: unknown, credentials: ReturnType<typeof resolveCredentials>): string {
-  const formatted = formatOpenAiAdminError(error, credentials);
-  if (error instanceof OpenAiAdminRateLimitError) return error.message;
-  if (error instanceof ArgumentError || error instanceof MissingCredentialsError || error instanceof InvalidAdminKeyError) return error.message;
-  if (error instanceof OpenAiAdminAuthError || error instanceof OpenAiAdminPermissionError || error instanceof OpenAiAdminApiError) {
-    return formatted;
-  }
-  if (error instanceof OpenAiAdminNotFoundError) return error.message;
-  const message = redactText(formatted, [credentials.adminKey]);
-  return truncate(message, 4000);
+/** Only messages this server wrote are shown; anything unexpected becomes a generic message (and is logged redacted). */
+function describeError(err: unknown): string {
+  if (err instanceof ArgumentError || err instanceof AdminKeyError || err instanceof AdminApiError) return err.message;
+  return 'Unexpected internal error while calling the OpenAI Admin API.';
 }
 
 export function buildToolset(tiers: ReadonlySet<ToolTier>): Toolset {
-  const enabled = ALL_TOOL_DEFS.filter((definition) => tiers.has(definition.tier));
-  const byName = new Map(enabled.map((definition) => [definition.tool.name, definition]));
-  const tools = enabled.map((definition) => definition.tool);
+  const enabled = ALL_TOOL_DEFS.filter((d) => tiers.has(d.tier));
+  const byName = new Map(enabled.map((d) => [d.tool.name, d]));
+  const tools = enabled.map((d) => d.tool);
 
-  async function dispatch(name: string, rawArgs: unknown, _signal?: AbortSignal): Promise<CallToolResultType> {
-    const definition = byName.get(name);
-    if (!definition || !tiers.has(definition.tier)) return errorResult(`Unknown tool: ${name}`);
+  async function dispatch(name: string, rawArgs: unknown, signal?: AbortSignal): Promise<CallToolResult> {
+    const def = byName.get(name);
+    if (!def || !tiers.has(def.tier)) return errorResult(`Unknown tool: ${name}`);
 
     const started = Date.now();
-    let credentials: OpenAiAdminCredentials | undefined;
+    let adminKey: string | undefined;
     try {
-      credentials = resolveCredentials();
-      const args = pickDeclaredArgs(definition.tool, rawArgs);
-      const value = await definition.handler(args, credentials);
-      logger.info('Tool call succeeded', { tool: name, tier: definition.tier, ms: Date.now() - started });
-      const rendered = redactText(
-        typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? 'null',
-        [credentials.adminKey],
-      );
-      const text = truncate(rendered, maxResponseChars());
-      return { content: [{ type: 'text', text }], isError: false };
-    } catch (error) {
-      const message = describeError(error, credentials ?? { adminKey: '' });
+      const creds = resolveCredentials();
+      adminKey = creds.adminKey;
+      const value = await runWithAbortSignal(signal, () => def.handler(pickDeclaredArgs(def.tool, rawArgs), creds));
+      logger.info('Tool call succeeded', { tool: name, ms: Date.now() - started });
+      return { content: [{ type: 'text', text: renderSafe(value, maxResponseChars(), [adminKey]) }] };
+    } catch (err) {
       logger.warn('Tool call failed', {
         tool: name,
-        tier: definition.tier,
         ms: Date.now() - started,
-        errorType: error instanceof Error ? error.constructor.name : typeof error,
+        status: err instanceof AdminApiError ? err.status : undefined,
+        requestId: err instanceof AdminApiError ? err.requestId : undefined,
+        errorType: err instanceof Error ? err.constructor.name : typeof err,
       });
-      return errorResult(message);
+      if (!(err instanceof ArgumentError || err instanceof AdminKeyError || err instanceof AdminApiError)) {
+        logger.error('Unexpected tool error', { tool: name, error: renderSafe(String(err), 500, [adminKey]) });
+      }
+      return errorResult(renderSafe(describeError(err), 4000, [adminKey]));
     }
   }
 
@@ -82,14 +75,20 @@ export function buildToolset(tiers: ReadonlySet<ToolTier>): Toolset {
 let defaultToolset: Toolset | undefined;
 const toolsetCache = new Map<string, Toolset>();
 
+/** Toolset for this process, from OPENAI_ADMIN_TOOL_TIERS. Built once so tools/list is stable. */
 export function getDefaultToolset(): Toolset {
   defaultToolset ??= buildToolset(parseToolTiers(process.env.OPENAI_ADMIN_TOOL_TIERS));
   return defaultToolset;
 }
 
+/**
+ * Toolset for a per-request tier set (already narrowed against the default
+ * toolset's tiers by the caller). Tiers outside the process configuration are
+ * dropped here as well, so this can never widen the surface.
+ */
 export function toolsetForTiers(requested: ReadonlySet<ToolTier>): Toolset {
   const base = getDefaultToolset();
-  const tiers = ALL_TIERS.filter((tier) => base.tiers.has(tier) && requested.has(tier));
+  const tiers = ALL_TIERS.filter((t) => base.tiers.has(t) && requested.has(t));
   if (tiers.length === base.tiers.size) return base;
   const key = tiers.join(',');
   let toolset = toolsetCache.get(key);
