@@ -20,6 +20,7 @@ Released versions are appended by semantic-release from Conventional Commits.
 ### Fixed
 
 - Redaction runs in linear time. The JWT pattern (`\beyJ...{8,}\....{8,}\....{8,}\b`) was quadratic on text such as `-eyJ` repeated (80k characters took 1.8 s; 4M characters would take over an hour) and is replaced by a single-pass scanner (4M characters in about 9 ms). The scanner also redacts a JWT glued to other text, including one glued onto the end of another JWT's signature.
+- Redaction no longer throws `RangeError: Maximum call stack size exceeded` on a long `sk-` run. The `sk-[A-Za-z0-9_-]{20,}` regex overflowed V8's backtrack stack from 8M characters, which is reachable when `OPENAI_ADMIN_MAX_UPSTREAM_BYTES` is raised. The `sk-` and `Bearer` regexes are replaced by single-pass scanners that redact exactly the same text, with no unbounded regex quantifiers left. Redaction now handles 32M characters in about 60 to 330 ms.
 - An oversized page is redacted once and then measured by slices, instead of re-redacting the whole page at every step of the shrink search.
 - A page whose first item alone exceeds the output cap no longer comes back as an empty `data` array with a "smaller limit" hint: the start of that item is returned as marked text in `truncated_item`, with the cursors kept and a hint to step through with `limit` 1.
 

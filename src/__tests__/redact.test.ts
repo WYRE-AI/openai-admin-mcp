@@ -85,6 +85,32 @@ describe('redaction', () => {
   });
 });
 
+describe('sk- and Bearer scanners match the regexes they replace', () => {
+  // The original patterns, used here only as an oracle on short inputs.
+  const oracle = (text: string) =>
+    text.replace(/(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/g, REDACTED).replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, REDACTED);
+
+  it('treats exactly the characters \\s matches as whitespace after "Bearer"', () => {
+    for (let c = 0; c < 0x10000; c++) {
+      const text = `x Bearer${String.fromCharCode(c)}tok`;
+      expect(redactText(text), `U+${c.toString(16)}`).toBe(oracle(text));
+    }
+  });
+
+  it('agrees with the original regexes on random text', () => {
+    // No "J" in the alphabet, so the JWT pass never fires and the output must match the oracle exactly.
+    const parts = ['sk-', 'sk', 's', 'k', '-', '_', 'a', 'Z', '9', 'x'.repeat(19), ' ', '\t', '\n', ' ', '　', 'Bearer', 'bEaReR',
+      'B', '=', '.', '~', '+', '/', ':', '"', 'é', 'K', 'ſ'];
+    let seed = 42;
+    const rand = (n: number) => (seed = (seed * 48_271) % 2_147_483_647) % n; // deterministic (MINSTD)
+    for (let i = 0; i < 20_000; i++) {
+      let text = '';
+      for (let len = rand(40); len > 0; len--) text += parts[rand(parts.length)];
+      expect(redactText(text), JSON.stringify(text)).toBe(oracle(text));
+    }
+  });
+});
+
 describe('JWT-shaped token redaction', () => {
   // A well-known sample token (jwt.io), not a credential.
   const JWT = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
@@ -163,6 +189,17 @@ describe('redaction runs in linear time (ReDoS)', () => {
       const text = make(unit, n);
       return () => redactText(text, [FAKE_ADMIN_KEY]);
     });
+  }, 60_000);
+
+  // A regex such as sk-[...]{20,} overflows V8's backtrack stack ("Maximum call stack size exceeded")
+  // on one long run; 8M chars is reachable when OPENAI_ADMIN_MAX_UPSTREAM_BYTES is raised.
+  it.each([
+    ['sk- + key chars', (n: number) => `sk-${'a'.repeat(n)}`, REDACTED],
+    ['Bearer + token chars', (n: number) => `Bearer ${'a'.repeat(n)}`, REDACTED],
+    ['Bearer + "=" run', (n: number) => `Bearer a${'='.repeat(n)}`, REDACTED],
+    ['Bearer + whitespace + token', (n: number) => `Bearer${' '.repeat(n)}tok`, REDACTED],
+  ])('redactText does not overflow the stack on a 32M-char run: %s', (_name, make, expected) => {
+    expect(redactText(make(32 * 1024 * 1024))).toBe(expected);
   }, 60_000);
 
   it('renderSafe shrinking a page of hostile items', () => {

@@ -33,24 +33,93 @@ export function redactValue(value: unknown, depth = 0): unknown {
   return value;
 }
 
-/**
- * Both patterns run in linear time: each can only start at a run boundary
- * ("sk-" after a non-key character, "Bearer" plus whitespace) and a match
- * consumes its whole run, so no input position is rescanned from many starts.
+/*
+ * Every text pass below is a hand-written single-pass scanner, not a regex
+ * with an unbounded quantifier: on one long run, a pattern such as
+ * sk-[A-Za-z0-9_-]{20,} overflows V8's backtrack stack ("Maximum call stack
+ * size exceeded" from 8M characters), and some shapes are quadratic.
  */
-const TEXT_PATTERNS: RegExp[] = [
-  // Full OpenAI keys (sk-admin-, sk-proj-, sk-svcacct-, legacy sk-). Vendor hints like "sk-abc...def" contain dots and do not match.
-  // The key must start at a non-key character (start, space, quote, "=", ":", ...), so names such as
-  // "helpdesk-automation-production" are left alone. The key in use is removed by exact match regardless.
-  /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/g,
-  /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
-];
 
 const DOT = 0x2e;
 
+/** Base64url characters: [A-Za-z0-9_-]. */
+function isKeyChar(c: number): boolean {
+  return (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || (c >= 0x30 && c <= 0x39) || c === 0x5f || c === 0x2d;
+}
+
 /** Base64url characters plus ".": [A-Za-z0-9_.-]. */
 function isTokenChar(c: number): boolean {
-  return (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || (c >= 0x30 && c <= 0x39) || c === 0x5f || c === 0x2d || c === DOT;
+  return isKeyChar(c) || c === DOT;
+}
+
+/** Bearer token characters: [A-Za-z0-9._~+/-]. */
+function isBearerChar(c: number): boolean {
+  return isTokenChar(c) || c === 0x7e || c === 0x2b || c === 0x2f;
+}
+
+/** Exactly the characters the regex \s matches (WhiteSpace and LineTerminator). */
+function isSpace(c: number): boolean {
+  return (
+    (c >= 0x09 && c <= 0x0d) || c === 0x20 || c === 0xa0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff
+  );
+}
+
+/** Index just past the run of characters passing `test` that starts at `from`. */
+function skipWhile(text: string, from: number, test: (c: number) => boolean): number {
+  let i = from;
+  while (i < text.length && test(text.charCodeAt(i))) i++;
+  return i;
+}
+
+/**
+ * Full OpenAI keys (sk-admin-, sk-proj-, sk-svcacct-, legacy sk-): "sk-" plus
+ * at least 20 [A-Za-z0-9_-], the whole run redacted. Vendor hints like
+ * "sk-abc...def" contain dots and do not match. The key must start at a
+ * non-key character (start, space, quote, "=", ":", ...), so names such as
+ * "helpdesk-automation-production" are left alone; the key in use is removed
+ * by exact match regardless. Same matches as
+ * /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/g, in one pass: after each "sk-"
+ * the search resumes at the end of its run, and any "sk-" inside that run
+ * follows a key character, so it could not match.
+ */
+function redactKeys(text: string): string {
+  const out: string[] = [];
+  let copied = 0;
+  for (let at = text.indexOf('sk-'); at >= 0; ) {
+    const end = skipWhile(text, at + 3, isKeyChar);
+    if (end - at - 3 >= 20 && (at === 0 || !isKeyChar(text.charCodeAt(at - 1)))) {
+      out.push(text.slice(copied, at), REDACTED);
+      copied = end;
+    }
+    at = text.indexOf('sk-', end);
+  }
+  out.push(text.slice(copied));
+  return out.join('');
+}
+
+/**
+ * "Bearer" (any case, at a word boundary), whitespace, then a token and any
+ * trailing "=": same matches as the regex \bBearer\s+[A-Za-z0-9._~+/-]+=* with
+ * flags gi. Only the fixed six-letter word is found by regex; the runs after
+ * it are scanned by hand, and the search resumes where the scan stopped.
+ */
+function redactBearerTokens(text: string): string {
+  const word = /\bbearer/gi;
+  const out: string[] = [];
+  let copied = 0;
+  for (let m = word.exec(text); m; m = word.exec(text)) {
+    const spaceEnd = skipWhile(text, word.lastIndex, isSpace);
+    const tokenEnd = skipWhile(text, spaceEnd, isBearerChar);
+    word.lastIndex = spaceEnd;
+    if (spaceEnd > m.index + 6 && tokenEnd > spaceEnd) {
+      out.push(text.slice(copied, m.index), REDACTED);
+      copied = skipWhile(text, tokenEnd, (c) => c === 0x3d);
+      word.lastIndex = copied;
+    }
+  }
+  out.push(text.slice(copied));
+  return out.join('');
 }
 
 /** Index of the first "eyJ" inside text[from, to), or -1. Never looks past `to`. */
@@ -115,8 +184,7 @@ export function redactText(text: string, knownSecrets: readonly (string | undefi
   for (const secret of knownSecrets) {
     if (secret && secret.length >= 4) out = out.split(secret).join(REDACTED);
   }
-  for (const pattern of TEXT_PATTERNS) out = out.replace(pattern, REDACTED);
-  return redactJwts(out);
+  return redactJwts(redactBearerTokens(redactKeys(out)));
 }
 
 export function truncate(text: string, maxChars: number): string {
