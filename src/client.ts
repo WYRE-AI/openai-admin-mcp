@@ -7,7 +7,9 @@
  *   https://api.openai.com/v1 at exactly that path;
  * - response bodies are bounded while streaming;
  * - every non-2xx is an error that keeps HTTP status, error type, message,
- *   param, code, and the x-request-id header.
+ *   param, code, and the x-request-id header; every other error about a
+ *   received response (redirect, oversized, unreadable, non-JSON) keeps
+ *   x-request-id too.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { validateAdminKey } from './auth.js';
@@ -99,11 +101,7 @@ export async function adminGet(creds: OpenAiAdminCredentials, req: AdminRequest)
 
   if ((res.status >= 300 && res.status < 400) || res.type === 'opaqueredirect') {
     await res.body?.cancel().catch(() => undefined);
-    throw new AdminApiError(
-      `OpenAI Admin API answered GET ${OPENAI_API_PREFIX}${req.path} with a redirect (HTTP ${res.status}); refusing to follow it.`,
-      res.status,
-      res.headers.get('x-request-id') ?? undefined,
-    );
+    throw responseError(res, `OpenAI Admin API answered GET ${OPENAI_API_PREFIX}${req.path} with a redirect (HTTP ${res.status}); refusing to follow it.`);
   }
   if (!res.ok) throw await vendorError(res);
 
@@ -112,8 +110,14 @@ export async function adminGet(creds: OpenAiAdminCredentials, req: AdminRequest)
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    throw new AdminApiError(`OpenAI Admin API returned a non-JSON body for GET ${OPENAI_API_PREFIX}${req.path}.`, res.status);
+    throw responseError(res, `OpenAI Admin API returned a non-JSON body for GET ${OPENAI_API_PREFIX}${req.path}.`);
   }
+}
+
+/** An error about a response we did receive, carrying its x-request-id (in the message, for support tickets, and on the error). */
+function responseError(res: Response, message: string): AdminApiError {
+  const requestId = res.headers.get('x-request-id') ?? undefined;
+  return new AdminApiError(requestId ? `${message} (request_id: ${requestId})` : message, res.status, requestId);
 }
 
 const MAX_VENDOR_MESSAGE = 1000;
@@ -159,7 +163,7 @@ async function vendorError(res: Response): Promise<AdminApiError> {
 
 /** Reads a response body as text, cancelling the stream as soon as it exceeds maxBytes. */
 async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
-  const tooLarge = () => new AdminApiError(`OpenAI Admin API response exceeded ${maxBytes} bytes; narrow the query with limit or a shorter time range.`);
+  const tooLarge = () => responseError(res, `OpenAI Admin API response exceeded ${maxBytes} bytes; narrow the query with limit or a shorter time range.`);
   const declared = Number.parseInt(res.headers.get('content-length') ?? '', 10);
   if (Number.isFinite(declared) && declared > maxBytes) {
     await res.body?.cancel().catch(() => undefined);
@@ -175,9 +179,9 @@ async function readBoundedText(res: Response, maxBytes: number): Promise<string>
       chunk = await reader.read();
     } catch (err) {
       const aborted = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
-      throw new AdminApiError(
+      throw responseError(
+        res,
         aborted ? 'The OpenAI Admin API request timed out or was cancelled.' : 'Could not read the OpenAI Admin API response (network error).',
-        res.status,
       );
     }
     const { done, value } = chunk;

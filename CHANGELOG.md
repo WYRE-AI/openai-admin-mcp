@@ -12,8 +12,10 @@ Released versions are appended by semantic-release from Conventional Commits.
 
 - Read-only MCP server for the OpenAI Admin API (WYREAI-664): stdio and stateless streamable HTTP (Conduit gateway) transports.
 - 30 read-tier tools, one per Admin API endpoint: organization users and invites, projects with their users, service accounts, API key metadata and rate limits, Admin API key metadata, audit logs, organization and project mTLS certificates, ten usage reports (completions, embeddings, moderations, images, audio speeches, audio transcriptions, vector stores, code interpreter sessions, file search calls, web search calls), and daily costs.
-- List tools expose the vendor's cursors (`after`, `before`) and `limit`; usage and cost tools expose `page` and `limit`. The vendor's `first_id`, `last_id`, `has_more`, and `next_page` come back unchanged; no automatic paging. `limit` is capped at the vendor maximum.
-- Vendor errors surface as tool errors with HTTP status, error type, message, param, code, and `x-request-id`; 401/403 say an OpenAI Admin key is required and this key is invalid or lacks permission; 429 includes `Retry-After`.
+- List tools expose the vendor's cursors (`after`, `before`) and `limit`; usage and cost tools expose `page` and `limit`. The vendor's `first_id`, `last_id`, `has_more`, and `next_page` come back unchanged; no automatic paging. `limit` is capped at the vendor maximum; for usage tools the cap follows `bucket_width` (1d 31, 1h 168, 1m 1440).
+- Vendor errors surface as tool errors with HTTP status, error type, message, param, code, and `x-request-id`; 401/403 say an OpenAI Admin key is required and this key is invalid or lacks permission; 429 includes `Retry-After`. Redirect, oversized, unreadable, and non-JSON responses also carry `x-request-id`.
+- A page larger than the output cap is shrunk item by item instead of cut as a string, so `first_id`, `last_id`, `has_more`, and `next_page` always survive; it reports `truncated`, `returned_items`, `total_items_in_page`, and a hint to use a smaller `limit`.
+- Descriptions follow the vendor reference: audit-log `tenant_only` (required for tenant-scoped events), image usage `sizes` enum, and when usage results carry `project_id`/`user_id`.
 
 ### Security
 
@@ -22,7 +24,7 @@ Released versions are appended by semantic-release from Conventional Commits.
 - Redirects are never followed (`redirect: "manual"`; any 3xx is an error).
 - Keys that do not start with `sk-`, and project keys (`sk-proj-`), are refused before any request with a clear "not an OpenAI Admin key" error.
 - Gateway mode (`AUTH_MODE=gateway`) reads the key only from `X-OpenAI-Admin-Key` and never from the environment; the process is locked to gateway mode once the HTTP server starts. stdio reads `OPENAI_ADMIN_KEY`.
-- The key is redacted from tool output, tool errors, and logs (exact match on the env key and the per-request gateway key, plus any full-length `sk-` key). Key hints and `*_key_id` fields are kept.
-- Upstream bodies are capped at 4 MiB by default (`OPENAI_ADMIN_MAX_UPSTREAM_BYTES`), and tool output is serialized compactly before truncation.
+- The key is redacted from tool output, tool errors, and logs (exact match on the env key and the per-request gateway key, plus any full-length `sk-` key at a non-word boundary, so names such as `helpdesk-automation-production` are not redacted). Key hints and `*_key_id` fields are kept.
+- Upstream bodies are capped at 4 MiB by default (`OPENAI_ADMIN_MAX_UPSTREAM_BYTES`), and tool output is serialized compactly and measured after redaction.
 - CI installs dependencies with `npm ci --ignore-scripts`, and checkouts use `persist-credentials: false`.
 - HTTP transport preserves the fleet contract: `X-Gateway-S2S` verification, fail-closed `CONDUIT_S2S_SECRET` (32+ characters, no placeholders), `X-Conduit-Tool-Tiers` can only narrow the tool set (empty header = zero tools), 1 MiB request cap, bounded upstream bodies.

@@ -41,11 +41,13 @@ Every tool is a `GET` against the fixed host `https://api.openai.com/v1`. Nothin
 
 The whole catalog is one table in [`src/tools/catalog.ts`](src/tools/catalog.ts). Names follow `openai_admin_<area>_<action>`: collections end in `_list`, single objects in `_get`, and project resources start with `project_`.
 
-**Pagination.** List tools take the vendor's cursors (`after`, and `before` where the endpoint has it) and `limit`, and return `object`, `data`, `first_id`, `last_id`, and `has_more` unchanged. Usage and cost tools take `page` (the `next_page` string from the previous response) and `limit` (number of time buckets), and return `has_more` and `next_page` unchanged. The server never pages automatically, and `limit` is capped at the vendor maximum (lists 100, usage 1440, costs 180).
+**Pagination.** List tools take the vendor's cursors (`after`, and `before` where the endpoint has it) and `limit`, and return `object`, `data`, `first_id`, `last_id`, and `has_more` unchanged. Usage and cost tools take `page` (the `next_page` string from the previous response) and `limit` (number of time buckets), and return `has_more` and `next_page` unchanged. The server never pages automatically, and `limit` is capped at the vendor maximum: lists 100, costs 180, and usage per `bucket_width` (1d 31, 1h 168, 1m 1440; unset `bucket_width` is 1d).
+
+**Large pages.** If a page does not fit under `OPENAI_ADMIN_MAX_RESPONSE_CHARS`, items are dropped from the end of `data` until it fits, and every other field (`first_id`, `last_id`, `has_more`, `next_page`) is kept. The output then says `truncated: true`, `returned_items`, `total_items_in_page`, and a hint to repeat the request with a smaller `limit` (the cursors describe the full page, so paging on from them would skip the dropped items). Only output that is not a page, or whose non-`data` fields alone are too large, is cut as a string.
 
 **Parameters.** Usage and cost times (`start_time`, `end_time`) and audit-log `effective_at_gt|gte|lt|lte` are Unix seconds (integers). Array filters are sent in bracket form (`group_by[]=model&project_ids[]=proj_x`), and `effective_at_*` as `effective_at[gte]` etc. Enums (`group_by`, `bucket_width`, `sources`, `context_levels`, `owner_project_access`, `order`, `include`) are checked before any request. Parameters you don't set are not sent. Path IDs are validated and percent-encoded.
 
-**Errors.** Every non-2xx answer is a tool error (`isError: true`) with the HTTP status, error type, message, `param`/`code` when present, and the `x-request-id` header as `request_id`. 401/403 say an OpenAI Admin key is required and this key is invalid or lacks permission. 429 includes `Retry-After`.
+**Errors.** Every non-2xx answer is a tool error (`isError: true`) with the HTTP status, error type, message, `param`/`code` when present, and the `x-request-id` header as `request_id`. Redirect, oversized, unreadable, and non-JSON responses carry `request_id` too. 401/403 say an OpenAI Admin key is required and this key is invalid or lacks permission. 429 includes `Retry-After`.
 
 ## Authentication
 
@@ -77,7 +79,7 @@ All tools are tier `read`, and `read` is the default (`OPENAI_ADMIN_TOOL_TIERS=r
 | `CONDUIT_S2S_SECRET` | unset | Required for HTTP. 32+ characters, not a placeholder (`openssl rand -hex 32`). Never logged. |
 | `MCP_ALLOW_INSECURE_DEV` | unset | `1` = local development without S2S; binds 127.0.0.1 only. |
 | `OPENAI_ADMIN_REQUEST_TIMEOUT_MS` | `30000` | Upstream request timeout (max 120000). |
-| `OPENAI_ADMIN_MAX_RESPONSE_CHARS` | `60000` | Tool output cap (redacted first, then truncated). |
+| `OPENAI_ADMIN_MAX_RESPONSE_CHARS` | `60000` | Tool output cap, measured after redaction. Pages are shrunk item by item so cursors survive. |
 | `OPENAI_ADMIN_MAX_UPSTREAM_BYTES` | `4194304` (4 MiB) | Upstream body cap, enforced while streaming (max 128 MiB). |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. Logs go to stderr and are redacted. |
 
@@ -106,7 +108,7 @@ docker compose up --build
 - Fixed upstream host; no base-URL override exists, and the built URL is checked to stay on `https://api.openai.com/v1` at the expected path.
 - Redirects are never followed; any 3xx is an error.
 - Keys that are not `sk-` keys, and `sk-proj-` keys, are refused before any request; the key is restricted to visible ASCII.
-- The key is redacted from tool output, tool errors, and logs (exact match on the env key and the per-request gateway key, plus any full-length `sk-` key). Key hints such as `redacted_value: "sk-abc...def"` and ID fields such as `api_key_id` are kept. Unexpected internal errors are reported generically.
+- The key is redacted from tool output, tool errors, and logs (exact match on the env key and the per-request gateway key, plus any full-length `sk-` key that starts at a non-word boundary, so names like `helpdesk-automation-production` are left alone). Key hints such as `redacted_value: "sk-abc...def"` and ID fields such as `api_key_id` are kept. Unexpected internal errors are reported generically.
 - HTTP fails closed without a real `CONDUIT_S2S_SECRET`; S2S verification is the fleet's shared `s2s-verify.ts`.
 - Only arguments declared in a tool's schema reach the handler.
 
