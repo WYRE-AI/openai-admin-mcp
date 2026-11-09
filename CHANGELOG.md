@@ -17,6 +17,12 @@ Released versions are appended by semantic-release from Conventional Commits.
 - A page larger than the output cap is shrunk item by item instead of cut as a string, so `first_id`, `last_id`, `has_more`, and `next_page` always survive; it reports `truncated`, `returned_items`, `total_items_in_page`, and a hint to use a smaller `limit`.
 - Descriptions follow the vendor reference: audit-log `tenant_only` (required for tenant-scoped events), image usage `sizes` enum, and when usage results carry `project_id`/`user_id`.
 
+### Fixed
+
+- Redaction runs in linear time. The JWT pattern (`\beyJ...{8,}\....{8,}\....{8,}\b`) was quadratic on text such as `-eyJ` repeated (80k characters took 1.8 s; 4M characters would take over an hour) and is replaced by a single-pass scanner (4M characters in about 9 ms). The scanner also redacts a JWT glued to other text, including one glued onto the end of another JWT's signature.
+- An oversized page is redacted once and then measured by slices, instead of re-redacting the whole page at every step of the shrink search.
+- A page whose first item alone exceeds the output cap no longer comes back as an empty `data` array with a "smaller limit" hint: the start of that item is returned as marked text in `truncated_item`, with the cursors kept and a hint to step through with `limit` 1.
+
 ### Security
 
 - Fixed upstream host `https://api.openai.com/v1`; no base-URL setting, header, or field exists. The built URL is checked to stay on that origin and path.

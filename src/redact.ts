@@ -33,14 +33,81 @@ export function redactValue(value: unknown, depth = 0): unknown {
   return value;
 }
 
+/**
+ * Both patterns run in linear time: each can only start at a run boundary
+ * ("sk-" after a non-key character, "Bearer" plus whitespace) and a match
+ * consumes its whole run, so no input position is rescanned from many starts.
+ */
 const TEXT_PATTERNS: RegExp[] = [
   // Full OpenAI keys (sk-admin-, sk-proj-, sk-svcacct-, legacy sk-). Vendor hints like "sk-abc...def" contain dots and do not match.
   // The key must start at a non-key character (start, space, quote, "=", ":", ...), so names such as
   // "helpdesk-automation-production" are left alone. The key in use is removed by exact match regardless.
   /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/g,
   /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
-  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
 ];
+
+const DOT = 0x2e;
+
+/** Base64url characters plus ".": [A-Za-z0-9_.-]. */
+function isTokenChar(c: number): boolean {
+  return (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || (c >= 0x30 && c <= 0x39) || c === 0x5f || c === 0x2d || c === DOT;
+}
+
+/** Index of the first "eyJ" inside text[from, to), or -1. Never looks past `to`. */
+function findEyJ(text: string, from: number, to: number): number {
+  for (let i = from; i + 3 <= to; i++) {
+    if (text.charCodeAt(i) === 0x65 && text.charCodeAt(i + 1) === 0x79 && text.charCodeAt(i + 2) === 0x4a) return i;
+  }
+  return -1;
+}
+
+/**
+ * Redacts JWT-shaped tokens: three consecutive "."-separated segments of
+ * [A-Za-z0-9_-], each at least 8 characters, the first counted from an "eyJ".
+ * No word boundary is needed, so a token glued to other text still matches
+ * (the text before its "eyJ" is kept), and every segment holding an "eyJ" is
+ * tried as a token start, so a token glued onto the end of another one's
+ * signature is redacted too. Overlapping matches merge into one redaction.
+ *
+ * O(n) in the text length: each maximal run of [A-Za-z0-9_.-] is scanned once
+ * to record its segment bounds, then its segments are walked once by index
+ * (each searched for "eyJ" at most once, only within itself). The regex this
+ * replaces, \beyJ[...]{8,}\.[...]{8,}\.[...]{8,}\b, retried from every "eyJ"
+ * of a long run and was quadratic on input such as "-eyJ" repeated.
+ */
+function redactJwts(text: string): string {
+  const out: string[] = [];
+  let copied = 0; // text[0, copied) is already in `out`
+  let i = 0;
+  while (i < text.length) {
+    if (!isTokenChar(text.charCodeAt(i))) {
+      i++;
+      continue;
+    }
+    const starts: number[] = [];
+    const ends: number[] = [];
+    let start = i;
+    for (; i < text.length && isTokenChar(text.charCodeAt(i)); i++) {
+      if (text.charCodeAt(i) === DOT) {
+        starts.push(start);
+        ends.push(i);
+        start = i + 1;
+      }
+    }
+    starts.push(start);
+    ends.push(i);
+    for (let k = 0; k + 2 < starts.length; k++) {
+      if (ends[k + 1] - starts[k + 1] < 8 || ends[k + 2] - starts[k + 2] < 8) continue;
+      const at = findEyJ(text, starts[k], ends[k]);
+      if (at < 0 || ends[k] - at < 11) continue;
+      // `at` before `copied` means this token starts inside the previous redaction: extend it instead.
+      if (at >= copied) out.push(text.slice(copied, at), REDACTED);
+      copied = ends[k + 2];
+    }
+  }
+  out.push(text.slice(copied));
+  return out.join('');
+}
 
 /** Pattern-based redaction plus exact removal of any secrets known for this request. */
 export function redactText(text: string, knownSecrets: readonly (string | undefined)[] = []): string {
@@ -49,7 +116,7 @@ export function redactText(text: string, knownSecrets: readonly (string | undefi
     if (secret && secret.length >= 4) out = out.split(secret).join(REDACTED);
   }
   for (const pattern of TEXT_PATTERNS) out = out.replace(pattern, REDACTED);
-  return out;
+  return redactJwts(out);
 }
 
 export function truncate(text: string, maxChars: number): string {
@@ -69,26 +136,60 @@ const PAGE_TRUNCATION_HINT =
   'The cursors (last_id, has_more, next_page) describe the full page, so paging on from them would skip the omitted items: ' +
   'repeat this request with a smaller limit instead.';
 
+const ITEM_TRUNCATION_HINT =
+  'The first item of this page alone is larger than the response can hold, so no complete item is returned: truncated_item holds ' +
+  'the start of its JSON as text, cut short. The cursors (last_id, has_more, next_page) describe the full page, so paging on from ' +
+  'them would skip the omitted items: repeat this request with limit 1 to step through the items one at a time.';
+
+/** Largest prefix of `text` whose JSON string encoding (quotes excluded) is at most `budget` characters. */
+function prefixWithin(text: string, budget: number): string {
+  // Escaping only lengthens text, so the answer is at most `budget` characters: the search never touches the rest of a huge item.
+  let lo = 0;
+  let hi = Math.min(text.length, budget);
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (JSON.stringify(text.slice(0, mid)).length - 2 <= budget) lo = mid;
+    else hi = mid - 1;
+  }
+  return text.slice(0, lo);
+}
+
 /**
  * A list or usage/cost page that does not fit: drop items from the end of
  * `data` until it does, keeping every other top-level field (the cursors) and
- * saying so explicitly. Undefined when even an empty `data` does not fit.
+ * saying so explicitly. When not even the first item fits whole, the start of
+ * that item is returned as clearly marked text (`truncated_item`) instead of
+ * an empty page. Undefined when even an empty `data` does not fit.
+ *
+ * The other fields and each item are serialized and redacted once, up front;
+ * the binary search then only joins already-redacted slices. Redacting the
+ * pieces separately matches redacting the whole text: they are joined by
+ * JSON punctuation outside any string, which no redaction pattern (and no
+ * token-shaped secret) crosses. `data` is written last.
  */
-function shrinkPage(page: Page, maxChars: number, render: (v: unknown) => string): string | undefined {
+function shrinkPage(page: Page, maxChars: number, redact: (s: string) => string): string | undefined {
   const total = page.data.length;
-  const withItems = (n: number) =>
-    render({ ...page, data: page.data.slice(0, n), truncated: true, returned_items: n, total_items_in_page: total, truncation_hint: PAGE_TRUNCATION_HINT });
-  const fits = (n: number) => withItems(n).length <= maxChars;
-  if (!fits(0)) return undefined;
+  const fields = redact(JSON.stringify({ ...page, data: undefined })).slice(1, -1);
+  const items = page.data.map((v) => redact(JSON.stringify(v) ?? 'null'));
+  const build = (n: number, meta: Record<string, unknown>) => {
+    const metaText = JSON.stringify({ truncated: true, returned_items: n, total_items_in_page: total, ...meta }).slice(1, -1);
+    return `{${fields ? `${fields},` : ''}${metaText},"data":[${items.slice(0, n).join(',')}]}`;
+  };
+  const withItems = (n: number) => build(n, { truncation_hint: PAGE_TRUNCATION_HINT });
+  if (withItems(0).length > maxChars) return undefined;
   // Binary search for the largest n in [0, total) that fits; output length grows with n.
   let lo = 0;
   let hi = total - 1;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (fits(mid)) lo = mid;
+    if (withItems(mid).length <= maxChars) lo = mid;
     else hi = mid - 1;
   }
-  return withItems(lo);
+  if (lo > 0 || total === 0) return withItems(lo);
+  // Not even the first item fits whole: return as much of it as fits, as marked text. Too small a cap for that falls back to a string cut.
+  const withPartial = (partial: string) => build(0, { truncation_hint: ITEM_TRUNCATION_HINT, truncated_item: partial });
+  const budget = maxChars - withPartial('').length;
+  return budget > 0 ? withPartial(prefixWithin(items[0], budget)) : undefined;
 }
 
 /**
@@ -99,10 +200,10 @@ function shrinkPage(page: Page, maxChars: number, render: (v: unknown) => string
  * too large, is cut as a string.
  */
 export function renderSafe(value: unknown, maxChars: number, knownSecrets: readonly (string | undefined)[] = []): string {
-  if (typeof value === 'string') return truncate(redactText(value, knownSecrets), maxChars);
-  const render = (v: unknown) => redactText(JSON.stringify(v) ?? 'null', knownSecrets);
+  const redact = (text: string) => redactText(text, knownSecrets);
+  if (typeof value === 'string') return truncate(redact(value), maxChars);
   const safe = redactValue(value);
-  const text = render(safe);
+  const text = redact(JSON.stringify(safe) ?? 'null');
   if (text.length <= maxChars) return text;
-  return (isPage(safe) && shrinkPage(safe, maxChars, render)) || truncate(text, maxChars);
+  return (isPage(safe) && shrinkPage(safe, maxChars, redact)) || truncate(text, maxChars);
 }
