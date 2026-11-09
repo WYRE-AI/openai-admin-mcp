@@ -1,0 +1,53 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "openai-admin-mcp",
+  "title": "OpenAI Admin MCP",
+  "description": "Read-only Model Context Protocol server for the OpenAI Admin API.",
+  "version": "0.0.0",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/asachs01/openai-admin-mcp:0.0.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "OPENAI_ADMIN_AUTH_MODE",
+          "description": "Credential source: env or gateway.",
+          "isRequired": false,
+          "default": "env",
+          "format": "string"
+        },
+        {
+          "name": "OPENAI_ADMIN_ADMIN_KEY",
+          "description": "OpenAI Admin API key. Required for stdio and env mode; gateway mode reads it from X-OpenAI-Admin-Key.",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "OPENAI_ADMIN_TOOL_TIERS",
+          "description": "Tool tiers exposed by this server. This server only defines read.",
+          "isRequired": false,
+          "default": "read",
+          "format": "string"
+        },
+        {
+          "name": "OPENAI_ADMIN_S2S_SECRET",
+          "description": "Gateway service-to-service secret. Required when AUTH_MODE=gateway.",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "LOG_LEVEL",
+          "description": "Log verbosity: debug, info, warn, error.",
+          "isRequired": false,
+          "default": "info",
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}

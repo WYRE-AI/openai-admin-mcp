@@ -1,0 +1,11 @@
+title = "openai-admin-mcp gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Exact local test fixture"
+regexTarget = "secret"
+regexes = [
+  '''^sk-admin-test-key$''',
+]
