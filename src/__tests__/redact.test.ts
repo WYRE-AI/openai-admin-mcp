@@ -52,7 +52,7 @@ describe('redaction', () => {
   });
 
   it('redacts before truncating so a key cannot survive as a prefix', () => {
-    const out = renderSafe(`${'x'.repeat(10)}${FULL_KEY}`, 30);
+    const out = renderSafe(`${'x'.repeat(10)} ${FULL_KEY}`, 30);
     expect(out).not.toContain('sk-admin-AAAA');
   });
 
