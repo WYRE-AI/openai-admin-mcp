@@ -183,7 +183,13 @@ export async function startHttpServer(config: HttpConfig = resolveHttpConfig()):
   const toolset = getDefaultToolset();
 
   const httpServer = createHttpServer(async (req, res) => {
-    const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    let pathname: string;
+    try {
+      pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    } catch {
+      sendJson(res, 400, { error: 'Bad request: invalid request target.' });
+      return;
+    }
 
     if (pathname === '/health') {
       // Liveness only: unauthenticated, reads no credentials.

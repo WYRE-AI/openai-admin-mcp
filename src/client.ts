@@ -170,7 +170,17 @@ async function readBoundedText(res: Response, maxBytes: number): Promise<string>
   const chunks: Uint8Array[] = [];
   let size = 0;
   for (;;) {
-    const { done, value } = await reader.read();
+    let chunk: Awaited<ReturnType<typeof reader.read>>;
+    try {
+      chunk = await reader.read();
+    } catch (err) {
+      const aborted = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      throw new AdminApiError(
+        aborted ? 'The OpenAI Admin API request timed out or was cancelled.' : 'Could not read the OpenAI Admin API response (network error).',
+        res.status,
+      );
+    }
+    const { done, value } = chunk;
     if (done) break;
     size += value.byteLength;
     if (size > maxBytes) {
