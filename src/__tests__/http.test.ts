@@ -244,6 +244,42 @@ describe('HTTP transport', () => {
     expect(upstream).toEqual([]);
   });
 
+  it('concurrent calls with different tenant keys each reach upstream with their own key', async () => {
+    const N = 24;
+    const keys = Array.from({ length: N }, (_, i) => `sk-admin-tenant-${String(i).padStart(2, '0')}-not-real-0000`);
+    const upstream: Array<{ authorization: string | null; tenant: string | null }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(String(input));
+        if (url.hostname === '127.0.0.1') return realFetch(input, init);
+        const authorization = new Headers(init?.headers).get('authorization');
+        // Yield a random amount so the calls interleave inside the server.
+        await new Promise((r) => setTimeout(r, Math.floor(Math.random() * 20)));
+        upstream.push({ authorization, tenant: url.searchParams.get('after') });
+        return jsonResponse({ object: 'list', data: [{ id: 'proj_1', name: `tenant ${url.searchParams.get('after')}` }], has_more: false });
+      }),
+    );
+    const port = await listen();
+    const results = await Promise.all(
+      keys.map(async (key, i) => {
+        // `after` tags each upstream request with the tenant index that sent it.
+        const body = JSON.stringify({ jsonrpc: '2.0', id: i, method: 'tools/call', params: { name: TOOL, arguments: { after: `tenant-${i}` } } });
+        const res = await post(port, body, { 'x-openai-admin-key': key, 'x-gateway-s2s': mint(FAKE_S2S_SECRET) });
+        return (await res.json()) as RpcResult;
+      }),
+    );
+    expect(upstream).toHaveLength(N);
+    for (const call of upstream) {
+      const i = Number(call.tenant!.replace('tenant-', ''));
+      expect(call.authorization, `tenant ${i}`).toBe(`Bearer ${keys[i]}`);
+    }
+    results.forEach((r, i) => {
+      expect(r.result.isError, `tenant ${i}`).toBeFalsy();
+      expect(r.result.content?.[0].text).toContain(`tenant tenant-${i}`);
+    });
+  });
+
   it('starting in gateway mode locks the process out of env credentials', async () => {
     await listen();
     process.env.OPENAI_ADMIN_KEY = FAKE_ENV_ADMIN_KEY;

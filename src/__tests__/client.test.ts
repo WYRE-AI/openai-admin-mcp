@@ -182,6 +182,35 @@ describe('error mapping', () => {
     expect(textOf(res)).toMatch(/could not reach/i);
   });
 
+  describe('x-request-id on every error path that has a response', () => {
+    const RID = { 'x-request-id': 'req_path_1' };
+
+    it.each([
+      ['a redirect', () => new Response(null, { status: 302, headers: { location: 'https://evil.example.net/', ...RID } })],
+      ['a non-JSON 200 body', () => new Response('<html>ok</html>', { status: 200, headers: RID })],
+      ['a declared content-length over the cap', () => new Response('{"data":[]}', { status: 200, headers: { 'content-length': '999999', ...RID } })],
+      ['a streamed body over the cap', () => new Response(JSON.stringify({ data: 'x'.repeat(4096) }), { status: 200, headers: RID })],
+      [
+        'a body stream that fails mid-read',
+        () =>
+          new Response(
+            new ReadableStream({
+              pull(controller) {
+                controller.error(new TypeError('terminated'));
+              },
+            }),
+            { status: 200, headers: RID },
+          ),
+      ],
+    ])('%s', async (_label, respond) => {
+      process.env.OPENAI_ADMIN_MAX_UPSTREAM_BYTES = '1024';
+      mockOpenAI([always(respond)]);
+      const res = await getDefaultToolset().dispatch(USERS, {});
+      expect(res.isError).toBe(true);
+      expect(textOf(res)).toContain('request_id: req_path_1');
+    });
+  });
+
   it('caps the upstream body while streaming', async () => {
     process.env.OPENAI_ADMIN_MAX_UPSTREAM_BYTES = '1024';
     mockOpenAI([always(() => new Response(JSON.stringify({ data: 'x'.repeat(4096) }), { status: 200 }))]);

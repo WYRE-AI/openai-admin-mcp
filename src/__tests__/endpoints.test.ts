@@ -421,6 +421,25 @@ describe('endpoint mapping (all 30 spec endpoints)', () => {
     }
   });
 
+  it('images sizes is the vendor enum', () => {
+    expect(schemaOf('openai_admin_usage_images').properties.sizes.items.enum).toEqual(['256x256', '512x512', '1024x1024', '1792x1792', '1024x1792']);
+  });
+
+  it('audit logs tenant_only says it is required to retrieve tenant-scoped events', () => {
+    const { description } = schemaOf('openai_admin_audit_logs_list').properties.tenant_only;
+    expect(description).toMatch(/tenant-scoped/);
+    expect(description).toMatch(/[Rr]equired/);
+    expect(description).toMatch(/role\.bound_to_resource/);
+  });
+
+  it('usage group_by says per-result project_id/user_id are only populated when grouped by them', () => {
+    for (const name of Object.keys(GROUP_BY).filter((n) => n !== 'openai_admin_costs')) {
+      const { description } = schemaOf(name).properties.group_by;
+      expect(description, name).toMatch(/only (populated|set) when grouped by/i);
+      expect(description, name).toMatch(/null/);
+    }
+  });
+
   it('usage/cost times are integer Unix seconds and the page token is a string', () => {
     for (const name of Object.keys(GROUP_BY)) {
       const { properties } = schemaOf(name);
@@ -474,14 +493,43 @@ describe('arguments', () => {
     expect(calls.map((c) => c.url.search)).toEqual(['', '', `?start_time=${T0}`, `?start_time=${T0}`]);
   });
 
-  it('caps limit at the vendor maximum', async () => {
+  it('caps list and cost limits at the vendor maximum', async () => {
     const { calls } = mockOpenAI([always(() => jsonResponse({ data: [] }))]);
     const ts = getDefaultToolset();
     await ts.dispatch('openai_admin_users_list', { limit: 999_999 });
     await ts.dispatch('openai_admin_audit_logs_list', { limit: 999_999 });
     await ts.dispatch('openai_admin_costs', { start_time: T0, limit: 999_999 });
-    await ts.dispatch('openai_admin_usage_completions', { start_time: T0, limit: 999_999 });
-    expect(calls.map((c) => c.url.searchParams.get('limit'))).toEqual(['100', '100', '180', '1440']);
+    expect(calls.map((c) => c.url.searchParams.get('limit'))).toEqual(['100', '100', '180']);
+  });
+
+  it.each([
+    // [bucket_width sent, limit asked, limit sent]. Vendor: 1d max 31, 1h max 168, 1m max 1440; unset bucket_width is 1d.
+    [undefined, 999_999, '31'],
+    ['1d', 999_999, '31'],
+    ['1d', 50, '31'],
+    ['1d', 31, '31'],
+    ['1h', 999_999, '168'],
+    ['1h', 50, '50'],
+    ['1m', 999_999, '1440'],
+    ['1m', 200, '200'],
+  ] as const)('usage limit is capped per bucket_width (%s, %i -> %s)', async (bucketWidth, asked, sent) => {
+    const { calls } = mockOpenAI([always(() => jsonResponse({ object: 'page', data: [] }))]);
+    for (const tool of ['openai_admin_usage_completions', 'openai_admin_usage_vector_stores', 'openai_admin_usage_file_search_calls']) {
+      const res = await getDefaultToolset().dispatch(tool, { start_time: T0, limit: asked, ...(bucketWidth ? { bucket_width: bucketWidth } : {}) });
+      expect(res.isError, textOf(res)).toBeFalsy();
+    }
+    expect(calls.map((c) => c.url.searchParams.get('limit'))).toEqual([sent, sent, sent]);
+  });
+
+  it('usage limit descriptions state the per-bucket defaults and maximums', () => {
+    const usageTools = Object.keys(GROUP_BY).filter((n) => n !== 'openai_admin_costs');
+    for (const name of usageTools) {
+      const { description } = schemaOf(name).properties.limit;
+      expect(description, name).toMatch(/1d.*default 7.*max 31/);
+      expect(description, name).toMatch(/1h.*default 24.*max 168/);
+      expect(description, name).toMatch(/1m.*default 60.*max 1440/);
+    }
+    expect(schemaOf('openai_admin_costs').properties.limit.description).toMatch(/1-180.*Default 7/);
   });
 
   it('rejects out-of-enum and malformed values before calling upstream', async () => {
@@ -494,6 +542,7 @@ describe('arguments', () => {
       ['openai_admin_usage_completions', { start_time: T0, group_by: ['size'] }],
       ['openai_admin_usage_completions', { start_time: T0, bucket_width: '1w' }],
       ['openai_admin_usage_images', { start_time: T0, sources: ['image.upscale'] }],
+      ['openai_admin_usage_images', { start_time: T0, sizes: ['999x999'] }],
       ['openai_admin_usage_web_search_calls', { start_time: T0, context_levels: ['max'] }],
       ['openai_admin_costs', { start_time: T0, bucket_width: '1h' }],
       ['openai_admin_costs', { start_time: T0, group_by: ['model'] }],
@@ -552,6 +601,23 @@ describe('pagination passthrough', () => {
     const { calls } = mockOpenAI([always(() => jsonResponse({ object: 'page', data: [] }))]);
     await getDefaultToolset().dispatch('openai_admin_usage_embeddings', { start_time: T0, page: '0007' });
     expect(calls[0].url.searchParams.get('page')).toBe('0007');
+  });
+
+  it('a page too large for the output cap keeps has_more and last_id and reports truncation', async () => {
+    process.env.OPENAI_ADMIN_MAX_RESPONSE_CHARS = '3000';
+    try {
+      const data = Array.from({ length: 100 }, (_, i) => ({ object: 'organization.user', id: `user-${i}`, email: `person${i}@example.com`, name: 'n'.repeat(50) }));
+      const body = { object: 'list', data, first_id: 'user-0', last_id: 'user-99', has_more: true };
+      mockOpenAI([always(() => jsonResponse(body))]);
+      const res = await getDefaultToolset().dispatch('openai_admin_users_list', { limit: 100 });
+      expect(res.isError, textOf(res)).toBeFalsy();
+      const parsed = JSON.parse(textOf(res));
+      expect(parsed).toMatchObject({ has_more: true, first_id: 'user-0', last_id: 'user-99', truncated: true, total_items_in_page: 100 });
+      expect(parsed.data).toHaveLength(parsed.returned_items);
+      expect(parsed.returned_items).toBeLessThan(100);
+    } finally {
+      delete process.env.OPENAI_ADMIN_MAX_RESPONSE_CHARS;
+    }
   });
 
   it('does not auto-page', async () => {
