@@ -1,0 +1,14 @@
+name: a path-traversal ID is rejected before any upstream call
+server:
+  command: node
+  args: [dist/index.js]
+  env:
+    OPENAI_ADMIN_KEY: sk-admin-eval-key-not-real-0000
+assert:
+  tool: openai_admin_user_get
+  args:
+    user_id: "../admin_api_keys"
+  expect:
+    is_error: true
+    contains: ["user_id"]
+timeout: 30s

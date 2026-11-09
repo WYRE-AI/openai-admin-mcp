@@ -1,0 +1,13 @@
+name: a project (non-Admin) API key returns is_error in stdio without calling out
+server:
+  command: node
+  args: [dist/index.js]
+  env:
+    OPENAI_ADMIN_KEY: sk-proj-eval-project-key-not-admin-0000
+assert:
+  tool: openai_admin_users_list
+  args: {}
+  expect:
+    is_error: true
+    contains: ["not an OpenAI Admin key"]
+timeout: 30s
