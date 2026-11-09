@@ -13,42 +13,55 @@ RUN npm run build && npm prune --omit=dev
 FROM node:22-alpine@sha256:0e1754758c2df4cfa3e68d59e2e1b7374bb7fd9ea6328eaaacf15cc934af8202 AS production
 
 RUN apk -U upgrade --no-cache \
-  && addgroup -g 1001 -S openai-admin \
-  && adduser -S openai-admin -u 1001 -G openai-admin
+  && addgroup -g 1001 -S openai \
+  && adduser -S openai -u 1001 -G openai
 
 WORKDIR /app
 
-COPY --from=builder --chown=openai-admin:openai-admin /app/package.json ./
-COPY --from=builder --chown=openai-admin:openai-admin /app/dist ./dist
-COPY --from=builder --chown=openai-admin:openai-admin /app/node_modules ./node_modules
+COPY --from=builder --chown=openai:openai /app/package.json ./
+COPY --from=builder --chown=openai:openai /app/dist ./dist
+COPY --from=builder --chown=openai:openai /app/node_modules ./node_modules
 
+# npm/npx are not needed at runtime and carry their own CVE surface.
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 
-USER openai-admin
+USER openai
 
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
   CMD wget --no-verbose --tries=1 --spider http://localhost:8080/health || exit 1
 
+# 0.0.0.0 is safe only because startup refuses to listen without a real
+# CONDUIT_S2S_SECRET, which is supplied at runtime by the platform and never
+# baked into the image. AUTH_MODE=gateway never falls back to env credentials;
+# the Admin key arrives per request on X-OpenAI-Admin-Key. Every tool is
+# read tier.
 ENV NODE_ENV=production \
     LOG_LEVEL=info \
     MCP_TRANSPORT=http \
     MCP_HTTP_PORT=8080 \
     MCP_HTTP_HOST=0.0.0.0 \
-    AUTH_MODE=gateway
+    AUTH_MODE=gateway \
+    OPENAI_ADMIN_TOOL_TIERS=read
 
-ARG VERSION=0.0.0
-ARG COMMIT_SHA=unknown
-ENV VERSION=${VERSION}
+CMD ["node", "dist/http.js"]
 
-LABEL io.modelcontextprotocol.server.name="openai-admin-mcp"
-LABEL io.modelcontextprotocol.server.version="${VERSION}"
-LABEL description="Read-only Model Context Protocol server for the OpenAI Admin API"
+ARG VERSION="unknown"
+ARG COMMIT_SHA="unknown"
+ARG BUILD_DATE="unknown"
+
+LABEL io.modelcontextprotocol.server.name="io.github.WYRE-AI/openai-admin-mcp"
+LABEL maintainer="engineering@wyre.ai"
+LABEL version="${VERSION}"
+LABEL description="OpenAI Admin MCP Server - read-only Model Context Protocol server for the OpenAI Admin API"
 LABEL org.opencontainers.image.title="openai-admin-mcp"
 LABEL org.opencontainers.image.description="Read-only Model Context Protocol server for the OpenAI Admin API"
-LABEL org.opencontainers.image.source="https://github.com/asachs01/openai-admin-mcp"
-LABEL org.opencontainers.image.documentation="https://github.com/asachs01/openai-admin-mcp/blob/main/README.md"
-LABEL org.opencontainers.image.url="https://github.com/asachs01/openai-admin-mcp/pkgs/container/openai-admin-mcp"
-LABEL org.opencontainers.image.vendor="Aaron Sachs"
+LABEL org.opencontainers.image.version="${VERSION}"
+LABEL org.opencontainers.image.created="${BUILD_DATE}"
+LABEL org.opencontainers.image.revision="${COMMIT_SHA}"
+LABEL org.opencontainers.image.source="https://github.com/WYRE-AI/openai-admin-mcp"
+LABEL org.opencontainers.image.documentation="https://github.com/WYRE-AI/openai-admin-mcp/blob/main/README.md"
+LABEL org.opencontainers.image.url="https://github.com/WYRE-AI/openai-admin-mcp/pkgs/container/openai-admin-mcp"
+LABEL org.opencontainers.image.vendor="Wyre Technology"
 LABEL org.opencontainers.image.licenses="MIT"

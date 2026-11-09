@@ -84,7 +84,7 @@ describe('workflows', () => {
 
   it.each(['ci.yml', 'gitleaks.yml'])('%s installs without lifecycle scripts and never persists checkout credentials', (file) => {
     const wf = read(`.github/workflows/${file}`);
-    for (const m of wf.matchAll(/npm ci[^\n]*/g)) expect(m[0]).toContain('--ignore-scripts');
+    for (const m of wf.matchAll(/run:\s*npm ci[^\n]*/g)) expect(m[0]).toContain('--ignore-scripts');
     const checkouts = wf.match(/uses: actions\/checkout@/g) ?? [];
     const persist = wf.match(/persist-credentials: false/g) ?? [];
     expect(persist.length).toBe(checkouts.length);

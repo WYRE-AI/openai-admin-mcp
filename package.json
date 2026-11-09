@@ -1,7 +1,7 @@
 {
-  "name": "openai-admin-mcp",
+  "name": "@wyre-ai/openai-admin-mcp",
   "version": "0.1.0",
-  "description": "Read-only Model Context Protocol server for the OpenAI Admin API, built for MSPs.",
+  "description": "Read-only MCP server for the OpenAI Admin API: seat, API key, usage, spend, and audit inventory for MSPs.",
   "type": "module",
   "main": "./dist/index.js",
   "bin": {
@@ -10,6 +10,11 @@
   "files": [
     "dist"
   ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WYRE-AI/openai-admin-mcp"
+  },
+  "homepage": "https://github.com/WYRE-AI/openai-admin-mcp",
   "scripts": {
     "build": "tsup",
     "prebuild": "npm run clean",
@@ -21,19 +26,17 @@
     "lint": "eslint . && node scripts/lint-destructive-warnings.mjs src",
     "lint:destructive": "node scripts/lint-destructive-warnings.mjs src",
     "typecheck": "tsc --noEmit",
-    "smoke": "npm run smoke:stdio",
-    "smoke:stdio": "node scripts/smoke-stdio.mjs",
+    "smoke": "node scripts/smoke-stdio.mjs",
     "clean": "rm -rf dist"
   },
   "keywords": [
-    "openai",
-    "openai-admin",
     "mcp",
-    "admin-api",
-    "read-only",
-    "msp"
+    "model-context-protocol",
+    "msp",
+    "openai",
+    "openai-admin"
   ],
-  "author": "Aaron Sachs",
+  "author": "WYRE Technology",
   "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2"

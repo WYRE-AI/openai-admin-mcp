@@ -1,4 +1,8 @@
 services:
+  # Gateway mode. The OpenAI Admin key arrives per request on
+  # X-OpenAI-Admin-Key. This service sets no OPENAI_ADMIN_KEY and loads
+  # no env_file, so a project .env cannot inject a static vendor key. Compose
+  # interpolates CONDUIT_S2S_SECRET from the shell.
   openai-admin-mcp:
     build: .
     ports:
@@ -10,7 +14,8 @@ services:
       - AUTH_MODE=gateway
       - OPENAI_ADMIN_TOOL_TIERS=read
       - LOG_LEVEL=${LOG_LEVEL:-info}
-      - OPENAI_ADMIN_S2S_SECRET=${OPENAI_ADMIN_S2S_SECRET:?set OPENAI_ADMIN_S2S_SECRET}
+      - CONDUIT_S2S_SECRET=${CONDUIT_S2S_SECRET:?set CONDUIT_S2S_SECRET}
+      # - MCP_ALLOWED_HOSTS=localhost,127.0.0.1
     read_only: true
     security_opt:
       - no-new-privileges:true
