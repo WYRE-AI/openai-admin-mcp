@@ -64,4 +64,4 @@ LABEL org.opencontainers.image.source="https://github.com/WYRE-AI/openai-admin-m
 LABEL org.opencontainers.image.documentation="https://github.com/WYRE-AI/openai-admin-mcp/blob/main/README.md"
 LABEL org.opencontainers.image.url="https://github.com/WYRE-AI/openai-admin-mcp/pkgs/container/openai-admin-mcp"
 LABEL org.opencontainers.image.vendor="Wyre Technology"
-LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.licenses="Apache-2.0"
