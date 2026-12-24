@@ -76,7 +76,7 @@ describe('Dockerfile', () => {
 describe('workflows', () => {
   it('release.yml pins the reviewed reusable workflow with actions: read and HIGH,CRITICAL', () => {
     const release = read('.github/workflows/release.yml');
-    expect(release).toContain('uses: WYRE-AI/reusable-workflows/.github/workflows/mcp-server-release.yml@508ef4ddcd19285d108423a27f44078a15451575');
+    expect(release).toContain('uses: WYRE-AI/reusable-workflows/.github/workflows/mcp-server-release.yml@4c8ca0362e784d01f7ad262ecd09132f8484f0e1');
     expect(release).toMatch(/^\s+actions: read\b/m);
     expect(release).toContain('fail-on-severity: HIGH,CRITICAL');
     expect(release).toContain('image-name: ghcr.io/wyre-ai/openai-admin-mcp');
