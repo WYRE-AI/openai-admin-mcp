@@ -128,4 +128,4 @@ Tests mock `fetch`; nothing calls an OpenAI host. `npm run smoke` starts the bui
 
 ## License
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE)
